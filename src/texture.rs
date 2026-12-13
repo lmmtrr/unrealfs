@@ -20,6 +20,24 @@ struct Mip<'a> {
     data: Option<&'a [u8]>,
 }
 
+fn decode_bc6h_unsigned(data: &[u8], width: usize, height: usize, pixels: &mut [u32]) -> std::result::Result<(), &'static str> {
+    let blocks_w = width / 4;
+    let blocks = blocks_w * (height / 4);
+    if data.len() < blocks * 16 || pixels.len() < width * height {
+        return Err("bc6h data too short");
+    }
+    let to_u8 = |v: f32| (v * 255.0).clamp(0.0, 255.0) as u8;
+    let mut block = [0f32; 48];
+    for (i, compressed) in data.chunks_exact(16).take(blocks).enumerate() {
+        bcdec_rs::bc6h_float(compressed, &mut block, 12, false);
+        let (bx, by) = (i % blocks_w * 4, i / blocks_w * 4);
+        for (k, px) in block.chunks_exact(3).enumerate() {
+            pixels[(by + k / 4) * width + bx + k % 4] = u32::from_le_bytes([to_u8(px[2]), to_u8(px[1]), to_u8(px[0]), 255]);
+        }
+    }
+    Ok(())
+}
+
 fn decode_blocks(
     data: &[u8],
     width: usize,
@@ -183,7 +201,7 @@ fn decode_pixels(format: &str, data: &[u8], width: usize, height: usize) -> Resu
         "PF_DXT5" => decode_blocks(data, width, height, 16, texture2ddecoder::decode_bc3),
         "PF_BC4" => decode_blocks(data, width, height, 8, texture2ddecoder::decode_bc4),
         "PF_BC7" => decode_blocks(data, width, height, 16, texture2ddecoder::decode_bc7),
-        "PF_BC6H" => decode_blocks(data, width, height, 16, texture2ddecoder::decode_bc6_unsigned),
+        "PF_BC6H" => decode_blocks(data, width, height, 16, decode_bc6h_unsigned),
         "PF_BC5" => {
             let mut rgba = decode_blocks(data, width, height, 16, texture2ddecoder::decode_bc5)?;
             for px in rgba.chunks_exact_mut(4) {

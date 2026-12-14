@@ -7,7 +7,9 @@ const VERSION_PACKAGE_VERSIONING: u8 = 1;
 const VERSION_LONG_FNAME: u8 = 2;
 const VERSION_LARGE_ENUMS: u8 = 3;
 const VERSION_EXPLICIT_ENUM_VALUES: u8 = 4;
+const VERSION_ENGINE_VERSIONING: u8 = 5;
 const MAX_TYPE_DEPTH: usize = 32;
+const MAX_BODY_SIZE: usize = 1 << 30;
 
 #[derive(Debug, Clone)]
 pub enum PropType {
@@ -64,6 +66,7 @@ pub struct Mappings {
     pub structs: HashMap<String, StructSchema>,
     pub enums: HashMap<String, Vec<(i64, String)>>,
     pub package_version: Option<(i32, i32)>,
+    pub engine_version: Option<(u16, u16, u16)>,
 }
 
 impl Mappings {
@@ -73,11 +76,18 @@ impl Mappings {
             return Err("not a .usmap file (bad magic)".into());
         }
         let version = r.u8()?;
-        if version > VERSION_EXPLICIT_ENUM_VALUES {
+        if version > VERSION_ENGINE_VERSIONING {
             return Err(format!("unsupported .usmap version {}", version));
         }
         let mut package_version = None;
+        let mut engine_version = None;
         if version >= VERSION_PACKAGE_VERSIONING && r.bool32()? {
+            if version >= VERSION_ENGINE_VERSIONING {
+                let engine = (r.u16()?, r.u16()?, r.u16()?);
+                r.skip(4)?;
+                r.fstring()?;
+                engine_version = Some(engine).filter(|v| v.0 > 0);
+            }
             package_version = Some((r.i32()?, r.i32()?));
             let custom_versions = r.count(20)?;
             r.skip(custom_versions * 20 + 4)?;
@@ -85,6 +95,9 @@ impl Mappings {
         let method = r.u8()?;
         let compressed_size = r.u32()? as usize;
         let size = r.u32()? as usize;
+        if size > MAX_BODY_SIZE {
+            return Err(format!(".usmap payload of {} bytes is too large", size));
+        }
         let payload = r.bytes(compressed_size)?;
         let body = match method {
             0 => payload.to_vec(),
@@ -103,7 +116,14 @@ impl Mappings {
                     .map_err(|e| format!("invalid ZStandard data in .usmap: {}", e))?;
                 out
             }
-            1 => return Err("Oodle-compressed .usmap files are not supported; export it uncompressed, with Brotli or with ZStandard".into()),
+            1 => {
+                let mut out = vec![0; size];
+                let written = oozextract::Extractor::new()
+                    .read_from_slice(payload, &mut out)
+                    .map_err(|e| format!("invalid Oodle data in .usmap: {}", e))?;
+                out.truncate(written);
+                out
+            }
             m => return Err(format!("unknown .usmap compression method {}", m)),
         };
         if body.len() != size {
@@ -111,6 +131,7 @@ impl Mappings {
         }
         let mut mappings = Body { r: Reader::new(&body), version, names: Vec::new(), depth: 0 }.read()?;
         mappings.package_version = package_version;
+        mappings.engine_version = engine_version;
         Ok(mappings)
     }
 
@@ -217,7 +238,10 @@ impl Body<'_> {
             28 => PropType::Optional(Box::new(self.prop_type()?)),
             29 => PropType::Utf8Str,
             30 => PropType::AnsiStr,
-            255 => PropType::Unknown,
+            31 => PropType::Object,
+            32 => PropType::MulticastDelegate,
+            33 => PropType::SoftObject,
+            34..=36 | 255 => PropType::Unknown,
             _ => return Err(format!("unknown .usmap property type {}", id)),
         })
     }
@@ -257,5 +281,101 @@ impl Body<'_> {
             mappings.structs.insert(name, StructSchema { super_name, prop_count, props });
         }
         Ok(mappings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&4u32.to_le_bytes());
+        for name in ["S", "A", "B", "E"] {
+            b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        for (index, name, ty) in [(0u16, 1i32, 31u8), (1, 2, 33), (2, 3, 34)] {
+            b.extend_from_slice(&index.to_le_bytes());
+            b.push(1);
+            b.extend_from_slice(&name.to_le_bytes());
+            b.push(ty);
+        }
+        b
+    }
+
+    fn file(version: u8, header: &[u8]) -> Vec<u8> {
+        let body = body();
+        let mut f = MAGIC.to_le_bytes().to_vec();
+        f.push(version);
+        f.extend_from_slice(header);
+        f.push(0);
+        f.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        f.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        f.extend_from_slice(&body);
+        f
+    }
+
+    fn versions() -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend_from_slice(&522i32.to_le_bytes());
+        h.extend_from_slice(&1009i32.to_le_bytes());
+        h.extend_from_slice(&1i32.to_le_bytes());
+        h.extend_from_slice(&[9; 16]);
+        h.extend_from_slice(&3i32.to_le_bytes());
+        h.extend_from_slice(&123u32.to_le_bytes());
+        h
+    }
+
+    fn check_props(m: &Mappings) {
+        let props = &m.find("S").unwrap().props;
+        assert!(matches!(props[0].ty, PropType::Object));
+        assert!(matches!(props[1].ty, PropType::SoftObject));
+        assert!(matches!(props[2].ty, PropType::Unknown));
+    }
+
+    #[test]
+    fn reads_version_5_engine_versioning() {
+        let mut h = 1i32.to_le_bytes().to_vec();
+        for v in [5u16, 4, 2] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        h.extend_from_slice(&456u32.to_le_bytes());
+        h.extend_from_slice(&14i32.to_le_bytes());
+        h.extend_from_slice(b"++UE5+Release\0");
+        h.extend_from_slice(&versions());
+        let m = Mappings::parse(&file(5, &h)).unwrap();
+        assert_eq!(m.engine_version, Some((5, 4, 2)));
+        assert_eq!(m.package_version, Some((522, 1009)));
+        check_props(&m);
+    }
+
+    #[test]
+    fn reads_version_5_without_versioning() {
+        let m = Mappings::parse(&file(5, &0i32.to_le_bytes())).unwrap();
+        assert_eq!(m.engine_version, None);
+        assert_eq!(m.package_version, None);
+        check_props(&m);
+    }
+
+    #[test]
+    fn reads_version_4_package_versioning() {
+        let mut h = 1i32.to_le_bytes().to_vec();
+        h.extend_from_slice(&versions());
+        let m = Mappings::parse(&file(4, &h)).unwrap();
+        assert_eq!(m.engine_version, None);
+        assert_eq!(m.package_version, Some((522, 1009)));
+        check_props(&m);
+    }
+
+    #[test]
+    fn rejects_version_6() {
+        assert!(Mappings::parse(&file(6, &0i32.to_le_bytes())).is_err());
     }
 }

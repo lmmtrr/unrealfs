@@ -468,6 +468,10 @@ impl Package {
         self.mappings.as_ref().and_then(|m| m.package_version).map_or(0, |(_, ue5)| ue5)
     }
 
+    pub fn engine_version(&self) -> Option<(u16, u16, u16)> {
+        self.engine_version.or_else(|| self.mappings.as_ref().and_then(|m| m.engine_version))
+    }
+
     pub fn large_world_coordinates(&self) -> bool {
         let version = self.effective_ue5_version();
         self.is_ue5 && (version == 0 || version >= UE5_LARGE_WORLD_COORDINATES)

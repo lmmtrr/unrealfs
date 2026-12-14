@@ -305,7 +305,7 @@ impl UeEnvironment {
                 return Ok(&self.meshes[path]);
             }
             let mut candidates = Profile::candidates(pkg.is_ue5);
-            if let Some((4, minor, _)) = pkg.engine_version {
+            if let Some((4, minor, _)) = pkg.engine_version() {
                 candidates.sort_by_key(|p| p.minor != minor as u32);
             }
             if let Some(last) = self.last_profile {

@@ -41,7 +41,7 @@ impl Layout {
             }
             return out;
         }
-        let engine_minor = pkg.engine_version.filter(|v| v.0 == 4).map(|v| v.1 as u32);
+        let engine_minor = pkg.engine_version().filter(|v| v.0 == 4).map(|v| v.1 as u32);
         let mut out = Vec::new();
         for (streamed_lods, buffer_strip_flags) in [(true, true), (true, false), (false, false)] {
             for section_extra in [0, 4, 8] {
@@ -56,7 +56,7 @@ impl Layout {
     }
 
     fn label(&self, pkg: &Package) -> String {
-        match pkg.engine_version {
+        match pkg.engine_version() {
             Some((major, minor, _)) => format!("UE{}.{}", major, minor),
             None if pkg.is_ue5 => "UE5".into(),
             None if self.streamed_lods => "UE4.23+".into(),

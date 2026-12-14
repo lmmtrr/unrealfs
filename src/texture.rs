@@ -1,11 +1,9 @@
 use crate::bulk::read_bulk_data;
-use crate::package::Package;
+use crate::package::{ObjectExport, Package};
 use crate::properties::read_object_header;
 use crate::reader::{Reader, Result};
 
-const TEXTURE_2D: &str = "Texture2D";
-const TEXTURE_CUBE: &str = "TextureCube";
-const TEXTURE_ARRAY: &str = "Texture2DArray";
+pub const TEXTURE_CLASSES: &[&str] = &["Texture2D", "TextureCube", "Texture2DArray"];
 
 pub struct DecodedTexture {
     pub width: usize,
@@ -243,12 +241,20 @@ fn decode_pixels(format: &str, data: &[u8], width: usize, height: usize) -> Resu
     }
 }
 
+pub fn is_texture_class(class: &str) -> bool {
+    TEXTURE_CLASSES.contains(&class)
+}
+
 pub fn read_texture(pkg: &Package) -> Result<DecodedTexture> {
     let export = pkg
         .exports
         .iter()
-        .find(|e| matches!(pkg.export_class_name(e), Some(TEXTURE_2D | TEXTURE_CUBE | TEXTURE_ARRAY)))
+        .find(|e| pkg.export_class_name(e).is_some_and(is_texture_class))
         .ok_or("package has no texture export")?;
+    read_texture_export(pkg, export)
+}
+
+pub fn read_texture_export(pkg: &Package, export: &ObjectExport) -> Result<DecodedTexture> {
     let data = pkg.export_data(export)?;
     let mut r = Reader::new(data);
     read_object_header(pkg, export, &mut r)?;

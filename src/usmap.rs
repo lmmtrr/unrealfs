@@ -1,3 +1,4 @@
+use crate::pak::decompress_oodle;
 use crate::reader::{Reader, Result};
 use std::collections::HashMap;
 use std::io::Read;
@@ -104,6 +105,7 @@ impl Mappings {
             2 => {
                 let mut out = Vec::new();
                 brotli_decompressor::Decompressor::new(payload, 4096)
+                    .take(size as u64 + 1)
                     .read_to_end(&mut out)
                     .map_err(|e| format!("invalid Brotli data in .usmap: {}", e))?;
                 out
@@ -112,17 +114,13 @@ impl Mappings {
                 let mut out = Vec::new();
                 ruzstd::decoding::StreamingDecoder::new(payload)
                     .map_err(|e| format!("invalid ZStandard data in .usmap: {}", e))?
+                    .take(size as u64 + 1)
                     .read_to_end(&mut out)
                     .map_err(|e| format!("invalid ZStandard data in .usmap: {}", e))?;
                 out
             }
             1 => {
-                let mut out = vec![0; size];
-                let written = oozextract::Extractor::new()
-                    .read_from_slice(payload, &mut out)
-                    .map_err(|e| format!("invalid Oodle data in .usmap: {}", e))?;
-                out.truncate(written);
-                out
+                decompress_oodle(payload, size).map_err(|e| format!("invalid Oodle data in .usmap: {}", e))?
             }
             m => return Err(format!("unknown .usmap compression method {}", m)),
         };
@@ -164,7 +162,7 @@ impl Mappings {
             if index < count {
                 return schema.props.iter().find_map(|p| {
                     let start = p.schema_index as usize;
-                    (index >= start && index < start + p.array_size.max(1) as usize).then_some((p, index - start))
+                    (index >= start && index < start + p.array_size.max(1) as usize).then(|| (p, index - start))
                 });
             }
             index -= count;
@@ -372,6 +370,15 @@ mod tests {
         assert_eq!(m.engine_version, None);
         assert_eq!(m.package_version, Some((522, 1009)));
         check_props(&m);
+    }
+
+    #[test]
+    fn finds_properties_stored_out_of_order() {
+        let mut m = Mappings::parse(&file(5, &0i32.to_le_bytes())).unwrap();
+        m.structs.get_mut("S").unwrap().props.reverse();
+        for index in 0..3 {
+            assert_eq!(m.property_at("S", index).map(|(p, i)| (p.schema_index as usize, i)), Some((index, 0)));
+        }
     }
 
     #[test]

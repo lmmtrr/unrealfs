@@ -240,6 +240,9 @@ impl IoStore {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if method_count.saturating_mul(method_length.max(1)) > r.remaining() {
+            return Err(format!("invalid .utoc compression method count {}", method_count));
+        }
         let mut methods = vec![String::new()];
         for _ in 0..method_count {
             let raw = r.bytes(method_length)?;
@@ -333,10 +336,11 @@ impl IoStore {
     pub fn read_range(&self, chunk: usize, start: usize, len: usize) -> Result<Vec<u8>> {
         let &(offset, size) = self.ranges.get(chunk).ok_or("a .utoc chunk index is out of range")?;
         let len = len.min((size as usize).saturating_sub(start));
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::new();
         if len == 0 {
             return Ok(out);
         }
+        out.try_reserve_exact(len).map_err(|_| format!("cannot allocate {} bytes for a .utoc chunk", len))?;
         let begin = offset + start as u64;
         let first = (begin / self.block_size) as usize;
         let last = ((begin + len as u64 - 1) / self.block_size) as usize;
@@ -368,8 +372,7 @@ mod tests {
         out.push(0);
     }
 
-    #[test]
-    fn reads_uncompressed_container() {
+    fn toc() -> Vec<u8> {
         let mut index = Vec::new();
         fstring(&mut index, "../../../");
         index.extend_from_slice(&2i32.to_le_bytes());
@@ -401,18 +404,44 @@ mod tests {
         toc.extend_from_slice(&(5u64 << 40).to_le_bytes());
         toc.extend_from_slice(&5u32.to_le_bytes());
         toc.extend(index);
-        let dir = std::env::temp_dir().join(format!("unrealfs-iostore-{}", std::process::id()));
+        toc
+    }
+
+    fn with_store<T>(name: &str, toc: &[u8], check: impl FnOnce(Result<IoStore>) -> T) -> T {
+        let dir = std::env::temp_dir().join(format!("unrealfs-iostore-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let utoc = dir.join("test.utoc");
-        std::fs::write(&utoc, &toc).unwrap();
+        std::fs::write(&utoc, toc).unwrap();
         std::fs::write(dir.join("test.ucas"), b"hello").unwrap();
-        let store = IoStore::open(&utoc).unwrap();
-        assert_eq!(store.files.len(), 1);
-        assert_eq!(store.relative_path(&store.files[0].path).unwrap(), Path::new("Game/a.ubulk"));
-        assert_eq!(store.read(store.files[0].chunk).unwrap(), b"hello");
-        assert_eq!(store.read_range(0, 1, 3).unwrap(), b"ell");
-        assert_eq!(store.find(42, ChunkKind::BulkData), Some(0));
-        drop(store);
+        let result = check(IoStore::open(&utoc));
         let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn reads_uncompressed_container() {
+        with_store("stored", &toc(), |store| {
+            let store = store.unwrap();
+            assert_eq!(store.files.len(), 1);
+            assert_eq!(store.relative_path(&store.files[0].path).unwrap(), Path::new("Game/a.ubulk"));
+            assert_eq!(store.read(store.files[0].chunk).unwrap(), b"hello");
+            assert_eq!(store.read_range(0, 1, 3).unwrap(), b"ell");
+            assert_eq!(store.find(42, ChunkKind::BulkData), Some(0));
+        });
+    }
+
+    #[test]
+    fn huge_chunk_size_is_an_error() {
+        let mut toc = toc();
+        toc[161..166].fill(0xFF);
+        with_store("chunk", &toc, |store| assert!(store.unwrap().read(0).is_err()));
+    }
+
+    #[test]
+    fn huge_method_count_is_an_error() {
+        let mut toc = toc();
+        toc[36..40].fill(0xFF);
+        toc[40..44].fill(0);
+        with_store("methods", &toc, |store| assert!(store.err().unwrap().contains("compression method count")));
     }
 }

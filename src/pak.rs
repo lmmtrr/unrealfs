@@ -16,6 +16,7 @@ const COMPRESSION_BLOCK_UNIT_BITS: u32 = 11;
 const FROZEN_FOOTER_SIZE: usize = 222;
 const BYTE_COMPRESSION_FOOTER_SIZE: usize = 189;
 const LZ4_MAX_RATIO: usize = 255;
+const OODLE_CHUNK_SIZE: usize = 0x40000;
 pub const NOT_PAK_ERROR: &str = "not an Unreal .pak file";
 pub const KEY_ERROR: &str = "this .pak is encrypted; set its AES key in Settings";
 pub const WRONG_KEY_ERROR: &str = "could not read the .pak index; the AES key may be wrong";
@@ -74,7 +75,7 @@ pub(crate) fn decrypt(data: &mut [u8], key: &[u8; 32]) {
 }
 
 pub(crate) fn aligned(size: usize) -> usize {
-    size.div_ceil(AES_BLOCK) * AES_BLOCK
+    size.div_ceil(AES_BLOCK).saturating_mul(AES_BLOCK)
 }
 
 struct Footer {
@@ -346,9 +347,21 @@ impl<D: AsRef<[u8]>> PakFile<D> {
     }
 }
 
+pub(crate) fn decompress_oodle(block: &[u8], limit: usize) -> Result<Vec<u8>> {
+    if limit.div_ceil(OODLE_CHUNK_SIZE) > block.len() {
+        return Err(format!("Oodle: {} bytes cannot decompress to {}", block.len(), limit));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(limit).map_err(|_| format!("cannot allocate {} bytes", limit))?;
+    out.resize(limit, 0);
+    let written = oozextract::Extractor::new().read_from_slice(block, &mut out).map_err(|e| format!("Oodle: {}", e))?;
+    out.truncate(written);
+    Ok(out)
+}
+
 pub(crate) fn decompress(codec: &str, block: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let cap = limit as u64 + 1;
+    let cap = (limit as u64).saturating_add(1);
     let result = match codec {
         "zlib" => flate2::read::ZlibDecoder::new(block).take(cap).read_to_end(&mut out).map(|_| ()),
         "gzip" => flate2::read::GzDecoder::new(block).take(cap).read_to_end(&mut out).map(|_| ()),
@@ -357,12 +370,7 @@ pub(crate) fn decompress(codec: &str, block: &[u8], limit: usize) -> Result<Vec<
             decoder.take(cap).read_to_end(&mut out).map(|_| ())
         }
         "lz4" => return lz4_flex::block::decompress(block, limit.min(block.len().saturating_mul(LZ4_MAX_RATIO))).map_err(|e| e.to_string()),
-        "oodle" => {
-            out.resize(limit, 0);
-            let written = oozextract::Extractor::new().read_from_slice(block, &mut out).map_err(|e| format!("Oodle: {}", e))?;
-            out.truncate(written);
-            return Ok(out);
-        }
+        "oodle" => return decompress_oodle(block, limit),
         other => return Err(format!("unsupported .pak compression {}", other)),
     };
     result.map_err(|e| e.to_string())?;
@@ -546,6 +554,14 @@ mod tests {
         pak.extend_from_slice(&index);
         pak.extend(footer(&[], 3, offset, index.len() as u64, &[]));
         assert!(PakFile::parse(pak, None).unwrap().package_entries().is_empty());
+    }
+
+    #[test]
+    fn hostile_sizes_are_errors() {
+        assert_eq!(aligned(usize::MAX) % AES_BLOCK, usize::MAX % AES_BLOCK);
+        assert!(decompress("oodle", &[0; 4], usize::MAX).is_err());
+        assert!(decompress("oodle", &[0; 4], 4 * OODLE_CHUNK_SIZE + 1).unwrap_err().contains("cannot decompress"));
+        assert_eq!(decompress("zlib", &zlib(b"abc"), usize::MAX).unwrap(), b"abc");
     }
 
     #[test]

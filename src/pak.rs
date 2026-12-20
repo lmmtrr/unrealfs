@@ -2,6 +2,7 @@ use crate::reader::{Reader, Result};
 use aes::cipher::{BlockCipherDecrypt, KeyInit};
 use aes::Aes256;
 use memmap2::Mmap;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
@@ -16,10 +17,12 @@ const COMPRESSION_BLOCK_UNIT_BITS: u32 = 11;
 const FROZEN_FOOTER_SIZE: usize = 222;
 const BYTE_COMPRESSION_FOOTER_SIZE: usize = 189;
 const LZ4_MAX_RATIO: usize = 255;
+const DELETED_ENTRY: i32 = i32::MIN;
 const OODLE_CHUNK_SIZE: usize = 0x40000;
 pub const NOT_PAK_ERROR: &str = "not an Unreal .pak file";
 pub const KEY_ERROR: &str = "this .pak is encrypted; set its AES key in Settings";
 pub const WRONG_KEY_ERROR: &str = "could not read the .pak index; the AES key may be wrong";
+const KEY_FORMAT_ERROR: &str = "an AES key must be 64 hexadecimal digits";
 
 struct FooterLayout {
     size: usize,
@@ -37,32 +40,71 @@ const FOOTERS: [FooterLayout; 6] = [
     FooterLayout { size: 44, magic_at: 0, versions: (1, 3), name_slots: 0 },
 ];
 
-static AES_KEY: RwLock<Option<[u8; 32]>> = RwLock::new(None);
+pub(crate) type KeyGuid = [u32; 4];
+
+#[derive(Default, Clone)]
+struct KeyRing {
+    main: Option<[u8; 32]>,
+    by_guid: HashMap<KeyGuid, [u8; 32]>,
+}
+
+static AES_KEYS: RwLock<Option<KeyRing>> = RwLock::new(None);
 
 pub fn set_aes_key(text: &str) -> Result<()> {
-    let text = text.trim();
-    if text.is_empty() {
-        *AES_KEY.write().unwrap() = None;
-        return Ok(());
-    }
-    *AES_KEY.write().unwrap() = Some(parse_key(text)?);
+    let ring = if text.trim().is_empty() { None } else { Some(parse_keys(text)?) };
+    *AES_KEYS.write().unwrap() = ring;
     Ok(())
 }
 
-fn parse_key(text: &str) -> Result<[u8; 32]> {
-    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("the AES key must be 64 hexadecimal digits".to_string());
+fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != N * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    let mut key = [0u8; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+    let mut out = [0u8; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
-    Ok(key)
+    Some(out)
 }
 
-pub(crate) fn current_key() -> Option<[u8; 32]> {
-    *AES_KEY.read().unwrap()
+fn parse_keys(text: &str) -> Result<KeyRing> {
+    let mut ring = KeyRing::default();
+    let mut guid = None;
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let prefixed = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"));
+        if let Some(key) = parse_hex::<32>(prefixed.unwrap_or(token)) {
+            match guid.take().filter(|g| *g != KeyGuid::default()) {
+                Some(guid) => {
+                    ring.by_guid.insert(guid, key);
+                }
+                None => {
+                    ring.main.get_or_insert(key);
+                }
+            }
+        } else if prefixed.is_some() {
+            return Err(KEY_FORMAT_ERROR.to_string());
+        } else if let Some(bytes) = parse_hex::<16>(&token.replace('-', "")) {
+            guid = Some(std::array::from_fn(|i| u32::from_be_bytes(std::array::from_fn(|j| bytes[i * 4 + j]))));
+        }
+    }
+    if ring.main.is_none() && ring.by_guid.is_empty() {
+        return Err(KEY_FORMAT_ERROR.to_string());
+    }
+    Ok(ring)
+}
+
+pub(crate) fn read_guid(r: &mut Reader) -> Result<KeyGuid> {
+    Ok([r.u32()?, r.u32()?, r.u32()?, r.u32()?])
+}
+
+impl KeyRing {
+    fn find(&self, guid: &KeyGuid) -> Option<[u8; 32]> {
+        self.by_guid.get(guid).copied().or(self.main)
+    }
+}
+
+pub(crate) fn key_for(guid: &KeyGuid) -> Option<[u8; 32]> {
+    AES_KEYS.read().unwrap().as_ref().and_then(|ring| ring.find(guid))
 }
 
 pub(crate) fn decrypt(data: &mut [u8], key: &[u8; 32]) {
@@ -80,6 +122,7 @@ pub(crate) fn aligned(size: usize) -> usize {
 
 struct Footer {
     version: u32,
+    guid: KeyGuid,
     encrypted: bool,
     index_offset: u64,
     index_size: u64,
@@ -100,6 +143,7 @@ fn read_footer(data: &[u8]) -> Result<Footer> {
             continue;
         }
         let encrypted = layout.magic_at > 0 && data[start + layout.magic_at - 1] != 0;
+        let guid = if layout.magic_at > size_of::<KeyGuid>() { read_guid(&mut Reader::new(&data[start..]))? } else { KeyGuid::default() };
         let index_offset = r.i64()? as u64;
         let index_size = r.i64()? as u64;
         r.skip(HASH_SIZE)?;
@@ -112,7 +156,7 @@ fn read_footer(data: &[u8]) -> Result<Footer> {
             let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
             names.push(String::from_utf8_lossy(&slot[..end]).to_ascii_lowercase());
         }
-        return Ok(Footer { version, encrypted, index_offset, index_size, names, byte_compression: layout.size == BYTE_COMPRESSION_FOOTER_SIZE });
+        return Ok(Footer { version, guid, encrypted, index_offset, index_size, names, byte_compression: layout.size == BYTE_COMPRESSION_FOOTER_SIZE });
     }
     Err(NOT_PAK_ERROR.to_string())
 }
@@ -249,6 +293,9 @@ fn read_entries(data: &[u8], footer: &Footer, key: Option<&[u8; 32]>) -> Result<
             let name = d.fstring()?;
             let path = format!("{}{}", dir.trim_start_matches('/'), name);
             let location = d.i32()?;
+            if location == DELETED_ENTRY {
+                continue;
+            }
             if location >= 0 {
                 entries.push(read_encoded_entry(encoded, location as usize, footer, path)?);
             } else {
@@ -262,11 +309,24 @@ fn read_entries(data: &[u8], footer: &Footer, key: Option<&[u8; 32]>) -> Result<
     Ok((mount, entries))
 }
 
+pub fn container_order(path: &Path) -> (u64, PathBuf) {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let patch = stem.strip_suffix("_p").map_or(0, |rest| rest.rsplit_once('_').and_then(|(_, n)| n.parse::<u64>().ok()).unwrap_or(0).saturating_add(1));
+    (patch, path.to_path_buf())
+}
+
+impl PakEntry {
+    pub fn size(&self) -> u64 {
+        self.uncompressed
+    }
+}
+
 impl PakFile<Mmap> {
     pub fn open(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
         let data = unsafe { Mmap::map(&file) }.map_err(|e| format!("{}: {}", path.display(), e))?;
-        PakFile::parse(data, current_key())
+        let key = read_footer(&data).ok().and_then(|footer| key_for(&footer.guid));
+        PakFile::parse(data, key)
     }
 }
 
@@ -434,6 +494,37 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_chosen_by_guid() {
+        let (main, other) = ("11".repeat(32), "22".repeat(32));
+        let guid = "0000000A0000000B0000000C0000000D";
+        let json = format!(r#"["0x{main}", [{{"guid": "{guid}", "key": "0x{other}", "name": "a.pak"}}]]"#);
+        let lines = format!("a.pak | {} | 0x{main}\nb.pak | {guid} | -\nc.pak | 0000000A-0000000B-0000000C-0000000D | 0x{other}", "0".repeat(32));
+        for text in [json, lines] {
+            let ring = parse_keys(&text).unwrap();
+            assert_eq!(ring.find(&[10, 11, 12, 13]), Some([0x22; 32]));
+            assert_eq!(ring.find(&[0; 4]), Some([0x11; 32]));
+            assert_eq!(ring.find(&[1; 4]), Some([0x11; 32]));
+        }
+        assert_eq!(parse_keys(&main).unwrap().find(&[0; 4]), Some([0x11; 32]));
+        assert!(parse_keys("0x1234").is_err());
+        assert!(parse_keys("key").is_err());
+    }
+
+    #[test]
+    fn patches_come_after_the_base_in_numeric_order() {
+        let mut paths = ["b/chunk_10_P.pak", "a/chunk_2_P.pak", "z/chunk.pak", "a/chunk_P.pak"].map(PathBuf::from);
+        paths.sort_by_cached_key(|p| container_order(p));
+        assert_eq!(paths, ["z/chunk.pak", "a/chunk_P.pak", "a/chunk_2_P.pak", "b/chunk_10_P.pak"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn footer_guid_is_read() {
+        let mut prefix: Vec<u8> = [10u32, 11, 12, 13].iter().flat_map(|v| v.to_le_bytes()).collect();
+        prefix.push(1);
+        assert_eq!(read_footer(&footer(&prefix, 11, 0, 0, &names("Zlib"))).unwrap().guid, [10, 11, 12, 13]);
+    }
+
+    #[test]
     fn legacy_uncompressed() {
         let body = b"hello pak";
         let mut record = u64s(&[0, body.len() as u64, body.len() as u64]);
@@ -505,9 +596,11 @@ mod tests {
         encoded.extend_from_slice(&(body.len() as u32).to_le_bytes());
         let mut directory = 1i32.to_le_bytes().to_vec();
         directory.extend(fstring("/Dir/"));
-        directory.extend_from_slice(&1i32.to_le_bytes());
+        directory.extend_from_slice(&2i32.to_le_bytes());
         directory.extend(fstring("e.ubulk"));
         directory.extend_from_slice(&0i32.to_le_bytes());
+        directory.extend(fstring("deleted.ubulk"));
+        directory.extend_from_slice(&DELETED_ENTRY.to_le_bytes());
         let directory_cipher = encrypt(&directory);
         let directory_offset = pak.len() as u64;
         pak.extend_from_slice(&directory_cipher);
@@ -529,6 +622,7 @@ mod tests {
         pak.extend(footer(&prefix, 11, offset, cipher.len() as u64, &names("")));
         assert_eq!(PakFile::parse(pak.clone(), None).err().unwrap(), KEY_ERROR);
         let parsed = PakFile::parse(pak, Some(KEY)).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
         assert_eq!(parsed.relative_path(&parsed.entries[0]).unwrap(), Path::new("Game/Dir/e.ubulk"));
         assert_eq!(parsed.read(&parsed.entries[0]).unwrap(), body);
     }
@@ -562,11 +656,5 @@ mod tests {
         assert!(decompress("oodle", &[0; 4], usize::MAX).is_err());
         assert!(decompress("oodle", &[0; 4], 4 * OODLE_CHUNK_SIZE + 1).unwrap_err().contains("cannot decompress"));
         assert_eq!(decompress("zlib", &zlib(b"abc"), usize::MAX).unwrap(), b"abc");
-    }
-
-    #[test]
-    fn key_parsing() {
-        assert_eq!(parse_key(&format!("0x{}", "07".repeat(32))).unwrap(), KEY);
-        assert!(parse_key("1234").is_err());
     }
 }

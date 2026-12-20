@@ -1,4 +1,4 @@
-use crate::pak::{KEY_ERROR, aligned, current_key, decompress, decrypt};
+use crate::pak::{KEY_ERROR, aligned, decompress, decrypt, key_for, read_guid};
 use crate::reader::{Reader, Result};
 use memmap2::Mmap;
 use std::collections::HashMap;
@@ -189,7 +189,7 @@ impl IoStore {
         let directory_size = r.u32()? as usize;
         let mut partition_count = r.u32()? as usize;
         let container_id = r.i64()? as u64;
-        r.skip(16)?;
+        let guid = read_guid(&mut r)?;
         let flags = r.u8()?;
         let encryption_method = r.u8()?;
         r.skip(2)?;
@@ -255,7 +255,7 @@ impl IoStore {
             r.skip(block_count.saturating_mul(SHA_SIZE))?;
         }
         let encrypted = flags & FLAG_ENCRYPTED != 0;
-        let key = current_key();
+        let key = key_for(&guid);
         let mut mount_point = String::new();
         let mut files = Vec::new();
         if version >= VERSION_DIRECTORY_INDEX && flags & FLAG_INDEXED != 0 && directory_size > 0 {
@@ -355,6 +355,15 @@ impl IoStore {
             return Err(format!("read {} bytes of a .utoc chunk, expected {}", out.len(), len));
         }
         Ok(out)
+    }
+
+    pub fn chunk_offset(&self, chunk: usize) -> u64 {
+        self.ranges.get(chunk).map_or(0, |r| r.0)
+    }
+
+    pub fn read_first_block(&self, chunk: usize) -> Result<Vec<u8>> {
+        let &(offset, _) = self.ranges.get(chunk).ok_or("a .utoc chunk index is out of range")?;
+        self.read_range(chunk, 0, (self.block_size - offset % self.block_size) as usize)
     }
 
     pub fn read(&self, chunk: usize) -> Result<Vec<u8>> {

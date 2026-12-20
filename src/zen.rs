@@ -1,7 +1,10 @@
 use crate::iostore::{ChunkKind, IoStore, is_utoc};
+use crate::pak::container_order;
 use crate::reader::{Reader, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const NAME_HASH_VERSION: u64 = 0xC164_0000;
 const CONTAINER_HEADER_SIGNATURE: u32 = 0x496F_436E;
@@ -24,7 +27,7 @@ const PKG_FILTER_EDITOR_ONLY: u32 = 0x8000_0000;
 const UE5_EXPORT_SIZE: usize = 44;
 const UE4_EXPORT_SIZE: usize = 96;
 const MAX_OUTER_DEPTH: usize = 64;
-pub const GLOBAL_ERROR: &str = "IoStore packages need global.utoc/global.ucas from the same folder";
+pub const GLOBAL_ERROR: &str = "IoStore packages need global.utoc/global.ucas from the same folder or the project's Content/Paks";
 
 #[derive(Clone, Copy)]
 struct MappedName {
@@ -39,6 +42,7 @@ struct ScriptObject {
     cdo_class: u64,
 }
 
+#[derive(Default)]
 struct GlobalData {
     names: Vec<String>,
     scripts: HashMap<u64, ScriptObject>,
@@ -85,7 +89,9 @@ struct ZenHeader {
 
 struct PackageRef {
     store: usize,
-    header: ZenHeader,
+    chunk: usize,
+    file: Option<u32>,
+    header: OnceLock<Option<Box<ZenHeader>>>,
 }
 
 pub struct IoStoreSet {
@@ -604,6 +610,7 @@ enum Key {
 
 struct Builder<'a> {
     set: &'a IoStoreSet,
+    shallow: bool,
     pkg: &'a ZenHeader,
     names: Vec<String>,
     interned: HashMap<String, i32>,
@@ -654,11 +661,12 @@ impl<'a> Builder<'a> {
         let set = self.set;
         match key {
             Key::Package(id) => {
-                let name = set.packages.get(&id).map_or("None", |p| p.header.name.as_str());
-                Import { class: self.intern("Package"), outer: 0, name: self.intern(name) }
+                let indexed = if self.shallow { set.indexed_name(id) } else { None };
+                let name = indexed.unwrap_or_else(|| set.header(id).map_or_else(|| "None".to_string(), |h| h.name.clone()));
+                Import { class: self.intern("Package"), outer: 0, name: self.intern(&name) }
             }
             Key::Export(id, index) => {
-                let Some(target) = set.packages.get(&id).map(|p| &p.header) else { return self.unknown() };
+                let Some(target) = set.header(id) else { return self.unknown() };
                 let Some(export) = target.exports.get(index) else { return self.unknown() };
                 let name = target.export_name(&set.global, index);
                 let class = set.object_name(target, export.class);
@@ -682,6 +690,10 @@ impl<'a> Builder<'a> {
                     };
                     Import { class: self.intern(&class), outer, name: self.intern(&name) }
                 }
+                TYPE_PACKAGE if self.shallow => match set.indexed_import(self.pkg, index) {
+                    Some((id, name)) => Import { class: self.intern("Object"), outer: self.import(Key::Package(id), depth), name: self.intern(&name) },
+                    None => self.unknown(),
+                },
                 TYPE_PACKAGE => match set.resolve_import(self.pkg, index) {
                     Some((id, export)) => self.build(Key::Export(id, export), depth),
                     None => self.unknown(),
@@ -700,6 +712,30 @@ impl<'a> Builder<'a> {
     }
 }
 
+fn package_name(path: &str) -> String {
+    let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    let Some((owner, inner)) = stem.split_once("/Content/") else { return format!("/{}", stem) };
+    let root = match owner.rsplit_once('/') {
+        Some((_, plugin)) => plugin,
+        None if owner.eq_ignore_ascii_case("Engine") => "Engine",
+        None => "Game",
+    };
+    format!("/{}/{}", root, inner)
+}
+
+fn global_tocs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries.flatten().map(|e| e.path()).filter(|path| is_utoc(path) && path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("global"))).collect()
+}
+
+fn find_global_tocs(dir: &Path) -> Vec<PathBuf> {
+    std::iter::once(dir.to_path_buf())
+        .chain(dir.ancestors().map(|a| a.join("Content").join("Paks")))
+        .map(|d| global_tocs(&d))
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
+}
+
 impl IoStoreSet {
     fn script_name(&self, index: u64) -> String {
         self.global.scripts.get(&index).map_or_else(|| "None".to_string(), |s| self.global.name(s.name))
@@ -711,8 +747,21 @@ impl IoStoreSet {
         }
         let package = *pkg.imported_packages.get(((index & INDEX_MASK) >> 32) as usize)?;
         let hash = *pkg.hashes.get(index as u32 as usize)?;
-        let target = &self.packages.get(&package)?.header;
+        let target = self.header(package)?;
         target.exports.iter().position(|e| e.key == hash).map(|export| (package, export))
+    }
+
+    fn indexed_name(&self, id: u64) -> Option<String> {
+        let package = self.packages.get(&id)?;
+        let store = self.stores.get(package.store)?;
+        let path = store.relative_path(&store.files.get(package.file? as usize)?.path)?;
+        Some(package_name(&path.to_string_lossy().replace('\\', "/")))
+    }
+
+    fn indexed_import(&self, pkg: &ZenHeader, index: u64) -> Option<(u64, String)> {
+        let id = *pkg.imported_packages.get(((index & INDEX_MASK) >> 32) as usize)?;
+        let name = self.indexed_name(id)?;
+        Some((id, format!("{}_C", name.rsplit('/').next().unwrap_or(&name))))
     }
 
     fn object_name(&self, pkg: &ZenHeader, index: u64) -> String {
@@ -722,55 +771,85 @@ impl IoStoreSet {
             (index, TYPE_SCRIPT) => self.script_name(index),
             (index, TYPE_PACKAGE) => self
                 .resolve_import(pkg, index)
-                .and_then(|(id, export)| self.packages.get(&id).map(|p| p.header.export_name(&self.global, export)))
+                .and_then(|(id, export)| self.header(id).map(|h| h.export_name(&self.global, export)))
                 .unwrap_or_else(|| "None".to_string()),
             _ => "None".to_string(),
         }
     }
 
     pub fn open(utocs: &[PathBuf]) -> Result<IoStoreSet> {
+        let (set, failures) = IoStoreSet::open_readable(utocs)?;
+        failures.into_iter().next().map_or(Ok(set), |(_, e)| Err(e))
+    }
+
+    pub fn open_readable(utocs: &[PathBuf]) -> Result<(IoStoreSet, Vec<(PathBuf, String)>)> {
         let mut paths = utocs.to_vec();
-        for dir in utocs.iter().filter_map(|p| p.parent()) {
-            let Ok(entries) = std::fs::read_dir(dir) else { continue };
-            for path in entries.flatten().map(|e| e.path()) {
-                let global = path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("global"));
-                if global && is_utoc(&path) && !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-        paths.sort();
+        let dirs: HashSet<&Path> = utocs.iter().filter_map(|p| p.parent()).collect();
+        paths.extend(dirs.into_iter().flat_map(find_global_tocs));
+        paths.sort_by_cached_key(|p| container_order(p));
         paths.dedup();
-        let stores = paths.iter().map(|p| IoStore::open(p)).collect::<Result<Vec<_>>>()?;
-        let global = stores.iter().find_map(|s| GlobalData::load(s).ok()).ok_or(GLOBAL_ERROR)?;
-        let mut entries = HashMap::new();
-        for store in &stores {
-            if let Some(data) = store.find(store.container_id, ChunkKind::ContainerHeader).and_then(|chunk| store.read(chunk).ok()) {
-                let _ = read_container_header(&data, store.ue5, &mut entries);
+        let mut failures = Vec::new();
+        let mut stores = Vec::new();
+        for (path, store) in paths.par_iter().map(|p| (p, IoStore::open(p))).collect::<Vec<_>>() {
+            match store {
+                Ok(store) => stores.push(store),
+                Err(e) => failures.push((path.clone(), e)),
             }
         }
+        let has_packages = stores.iter().any(|s| s.chunks.iter().any(|c| c.kind == ChunkKind::ExportBundleData.code(s.ue5)));
+        let global = match stores.iter().find_map(|s| GlobalData::load(s).ok()) {
+            Some(global) => global,
+            None if has_packages => return Err(GLOBAL_ERROR.to_string()),
+            None => GlobalData::default(),
+        };
+        let tables: Vec<HashMap<u64, StoreEntry>> = stores
+            .par_iter()
+            .map(|store| {
+                let mut entries = HashMap::new();
+                if let Some(data) = store.find(store.container_id, ChunkKind::ContainerHeader).and_then(|chunk| store.read(chunk).ok()) {
+                    let _ = read_container_header(&data, store.ue5, &mut entries);
+                }
+                entries
+            })
+            .collect();
+        let entries = tables.into_iter().flatten().collect();
         let mut packages = HashMap::new();
         for (index, store) in stores.iter().enumerate() {
             let kind = ChunkKind::ExportBundleData.code(store.ue5);
+            let files: HashMap<usize, u32> = store.files.iter().enumerate().map(|(i, f)| (f.chunk, i as u32)).collect();
             for (chunk, id) in store.chunks.iter().enumerate().filter(|(_, c)| c.kind == kind && c.index == 0) {
-                let header = store
-                    .read_range(chunk, 0, UE4_SUMMARY_SIZE)
-                    .ok()
-                    .and_then(|prefix| header_length(&prefix, store.ue5))
-                    .and_then(|len| store.read_range(chunk, 0, len.max(UE4_SUMMARY_SIZE)).ok())
-                    .and_then(|data| parse_header(&data, store.ue5, entries.get(&id.id)).ok());
-                if let Some(header) = header {
-                    packages.insert(id.id, PackageRef { store: index, header });
-                }
+                packages.insert(id.id, PackageRef { store: index, chunk, file: files.get(&chunk).copied(), header: OnceLock::new() });
             }
         }
-        let mut global_exports = HashMap::new();
-        for (&id, package) in packages.iter().filter(|(_, p)| !p.header.ue5) {
-            for (index, export) in package.header.exports.iter().enumerate().filter(|(_, e)| e.key != NULL_INDEX) {
-                global_exports.insert(export.key, (id, index));
-            }
+        let mut set = IoStoreSet { stores, global, entries, packages, global_exports: HashMap::new() };
+        set.global_exports = set.collect_global_exports();
+        Ok((set, failures))
+    }
+
+    fn load_header(&self, store: usize, chunk: usize) -> Result<ZenHeader> {
+        let store = self.stores.get(store).ok_or("invalid IoStore container")?;
+        let id = store.chunks.get(chunk).ok_or("invalid IoStore chunk")?.id;
+        let mut data = store.read_first_block(chunk)?;
+        let len = header_length(&data, store.ue5).ok_or("IoStore package header is truncated")?.max(UE4_SUMMARY_SIZE);
+        if len > data.len() && data.len() < store.chunk_size(chunk) {
+            data = store.read_range(chunk, 0, len)?;
         }
-        Ok(IoStoreSet { stores, global, entries, packages, global_exports })
+        data.truncate(len);
+        parse_header(&data, store.ue5, self.entries.get(&id))
+    }
+
+    fn header(&self, id: u64) -> Option<&ZenHeader> {
+        let package = self.packages.get(&id)?;
+        package.header.get_or_init(|| self.load_header(package.store, package.chunk).ok().map(Box::new)).as_deref()
+    }
+
+    fn collect_global_exports(&self) -> HashMap<u64, (u64, usize)> {
+        let mut ids: Vec<u64> = self.packages.iter().filter(|(_, p)| !self.stores[p.store].ue5).map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids.par_iter()
+            .filter_map(|&id| Some((id, self.header(id)?)))
+            .flat_map_iter(|(id, header)| header.exports.iter().enumerate().filter(|(_, e)| e.key != NULL_INDEX).map(move |(i, e)| (e.key, (id, i))))
+            .collect()
     }
 
     pub fn package_count(&self) -> usize {
@@ -790,8 +869,9 @@ impl IoStoreSet {
                 .collect();
         }
         let mut out = Vec::new();
-        for (&id, package) in self.packages.iter().filter(|(_, p)| p.store == store) {
-            let base = package.header.name.trim_start_matches('/');
+        for &id in self.packages.iter().filter(|(_, p)| p.store == store).map(|(id, _)| id) {
+            let Some(header) = self.header(id) else { continue };
+            let base = header.name.trim_start_matches('/');
             if base.is_empty() || base == "None" || !Path::new(base).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
                 continue;
             }
@@ -804,14 +884,14 @@ impl IoStoreSet {
         out
     }
 
-    pub fn extract_header(&self, entry: &IoEntry) -> Option<(PathBuf, Vec<u8>)> {
+    pub fn scan_header(&self, entry: &IoEntry) -> Option<(PathBuf, Vec<u8>)> {
         let store = self.stores.get(entry.store)?;
         let id = store.chunks.get(entry.chunk)?;
         if id.kind != ChunkKind::ExportBundleData.code(store.ue5) {
             return None;
         }
-        let package = self.packages.get(&id.id).filter(|p| p.store == entry.store)?;
-        let (uasset, _) = self.convert_parts(&package.header, None, store.chunk_size(entry.chunk));
+        let header = self.load_header(entry.store, entry.chunk).ok()?;
+        let (uasset, _) = self.convert_parts(&header, None, store.chunk_size(entry.chunk), header.ue5);
         Some((uasset_path(&entry.path), uasset))
     }
 
@@ -828,12 +908,13 @@ impl IoStoreSet {
     }
 
     fn convert(&self, pkg: &ZenHeader, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        self.convert_parts(pkg, Some(data), data.len())
+        self.convert_parts(pkg, Some(data), data.len(), false)
     }
 
-    fn convert_parts(&self, pkg: &ZenHeader, data: Option<&[u8]>, chunk_len: usize) -> (Vec<u8>, Vec<u8>) {
+    fn convert_parts(&self, pkg: &ZenHeader, data: Option<&[u8]>, chunk_len: usize, shallow: bool) -> (Vec<u8>, Vec<u8>) {
         let mut b = Builder {
             set: self,
+            shallow,
             pkg,
             names: pkg.names.clone(),
             interned: pkg.names.iter().enumerate().rev().map(|(i, n)| (n.clone(), i as i32)).collect(),
@@ -1040,12 +1121,38 @@ mod tests {
     }
 
     #[test]
+    fn package_names_come_from_paths() {
+        for (path, name) in [
+            ("Project/Content/Art/A.uasset", "/Game/Art/A"),
+            ("Engine/Content/B.uasset", "/Engine/B"),
+            ("Project/Plugins/Tool/Content/C.umap", "/Tool/C"),
+        ] {
+            assert_eq!(package_name(path), name);
+        }
+    }
+
+    #[test]
+    fn global_is_found_in_the_project_paks() {
+        let root = std::env::temp_dir().join(format!("unrealfs-global-{}", std::process::id()));
+        let (paks, patch) = (root.join("Content").join("Paks"), root.join("Saved").join("Patch"));
+        std::fs::create_dir_all(&paks).unwrap();
+        std::fs::create_dir_all(&patch).unwrap();
+        std::fs::write(paks.join("global.utoc"), b"").unwrap();
+        let found = find_global_tocs(&patch);
+        std::fs::write(patch.join("global.utoc"), b"").unwrap();
+        let sibling = find_global_tocs(&patch);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, [paks.join("global.utoc")]);
+        assert_eq!(sibling, [patch.join("global.utoc")]);
+    }
+
+    #[test]
     fn converts_ue5_zen_package() {
         let data = zen_ue5();
         let header = parse_header(&data, true, None).unwrap();
         assert_eq!(header.name, "/Game/Mesh");
         let (uasset, uexp) = set().convert(&header, &data);
-        assert_eq!(set().convert_parts(&header, None, data.len()), (uasset.clone(), Vec::new()));
+        assert_eq!(set().convert_parts(&header, None, data.len(), false), (uasset.clone(), Vec::new()));
         let pkg = Package::parse("Mesh.uasset", &uasset, uexp, None).unwrap();
         assert!(pkg.is_ue5 && pkg.unversioned_properties);
         assert_eq!(pkg.header_size, 1000);
@@ -1056,6 +1163,48 @@ mod tests {
         assert_eq!(pkg.export_data(export).unwrap(), &[1, 2, 3, 4]);
         let resources = pkg.data_resources.as_ref().unwrap();
         assert_eq!((resources[0].serial_size, resources[0].legacy_flags), (16, 0x100));
+    }
+
+    #[test]
+    fn tag_layout_is_detected_without_a_version() {
+        let data = zen_ue5();
+        let (uasset, uexp) = set().convert(&parse_header(&data, true, None).unwrap(), &data);
+        let complete = |names: i32| {
+            let mut out = vec![0u8];
+            for v in [names, 0, names + 1, 0, 0, 4] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push(0);
+            for v in [7, names + 2, 0, 0] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let legacy = |names: i32| {
+            let mut out = Vec::new();
+            for v in [names, 0, names + 1, 0, 4, 0] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push(0);
+            for v in [7, names + 2, 0, 0] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        for (is_complete, bytes) in [(true, complete as fn(i32) -> Vec<u8>), (false, legacy as fn(i32) -> Vec<u8>)] {
+            let mut pkg = Package::parse("Mesh.uasset", &uasset, uexp.clone(), None).unwrap();
+            let first = pkg.names.len() as i32;
+            pkg.names.extend(["Value", "IntProperty", "None"].map(String::from));
+            pkg.unversioned_properties = false;
+            pkg.uexp = bytes(first);
+            pkg.exports[0].serial_offset = pkg.header_size as i64;
+            pkg.exports[0].serial_size = pkg.uexp.len() as i64;
+            pkg.detect_tag_layout();
+            assert_eq!(pkg.complete_type_names(), is_complete);
+            let data = pkg.export_data(&pkg.exports[0]).unwrap();
+            let props = crate::properties::read_object_header(&pkg, &pkg.exports[0], &mut Reader::new(data)).unwrap();
+            assert!(matches!(props["Value"], crate::properties::PropValue::Int(7)));
+        }
     }
 
     #[test]
@@ -1088,7 +1237,7 @@ mod tests {
         };
         let data = [0, 0, 0, 0, 7, 8, 9, 5, 6];
         let (uasset, uexp) = set().convert(&header, &data);
-        assert_eq!(set().convert_parts(&header, None, data.len()), (uasset.clone(), Vec::new()));
+        assert_eq!(set().convert_parts(&header, None, data.len(), false), (uasset.clone(), Vec::new()));
         let pkg = Package::parse("Mesh.uasset", &uasset, uexp, None).unwrap();
         assert!(!pkg.is_ue5 && pkg.data_resources.is_none());
         assert_eq!(pkg.export_data(&pkg.exports[0]).unwrap(), &[5, 6]);

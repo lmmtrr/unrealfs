@@ -1,3 +1,4 @@
+use crate::properties::read_object_header;
 use crate::reader::{Reader, Result};
 use crate::usmap::Mappings;
 use std::collections::BTreeMap;
@@ -15,6 +16,8 @@ const UE5_ADD_SOFTOBJECTPATH_LIST: i32 = 1008;
 const UE5_DATA_RESOURCES: i32 = 1009;
 const UE5_PROPERTY_TAG_EXTENSION: i32 = 1011;
 const UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME: i32 = 1012;
+const TAG_LAYOUTS: [i32; 3] = [0, UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME, UE5_PROPERTY_TAG_EXTENSION];
+const TAG_LAYOUT_SAMPLES: usize = 8;
 const UE5_METADATA_SERIALIZATION_OFFSET: i32 = 1014;
 const UE5_VERSE_CELLS: i32 = 1015;
 const UE5_IMPORT_TYPE_HIERARCHIES: i32 = 1018;
@@ -274,17 +277,25 @@ impl Package {
     }
 
     pub fn open(uasset: &Path) -> Result<Package> {
-        crate::lazy::ensure(uasset)?;
-        let bytes = std::fs::read(uasset).map_err(|e| format!("{}: {}", uasset.display(), e))?;
+        let mut packed = crate::lazy::read(uasset).transpose()?;
+        let mut read = |path: &Path| match &mut packed {
+            Some(files) => {
+                let at = files.iter().position(|(p, _)| p == path).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+                Ok(files.swap_remove(at).1)
+            }
+            None => std::fs::read(path),
+        };
+        let bytes = read(uasset).map_err(|e| format!("{}: {}", uasset.display(), e))?;
         let uexp_path = uasset.with_extension("uexp");
-        let ubulk = std::fs::read(uasset.with_extension("ubulk")).ok();
+        let ubulk = read(&uasset.with_extension("ubulk")).ok();
+        let uptnl = read(&uasset.with_extension("uptnl")).ok();
         let path = uasset.to_string_lossy();
-        let mut pkg = match std::fs::read(&uexp_path) {
+        let mut pkg = match read(&uexp_path) {
             Ok(uexp) => Package::parse(&path, &bytes, uexp, ubulk)?,
             Err(_) if Package::has_embedded_exports(&bytes) => Package::parse_embedded(&path, &bytes, ubulk)?,
             Err(e) => return Err(format!("{}: {}", uexp_path.display(), e)),
         };
-        pkg.uptnl = std::fs::read(uasset.with_extension("uptnl")).ok();
+        pkg.uptnl = uptnl;
         Ok(pkg)
     }
 
@@ -295,6 +306,7 @@ impl Package {
     pub fn parse_embedded(path: &str, uasset: &[u8], ubulk: Option<Vec<u8>>) -> Result<Package> {
         let mut pkg = Package::parse(path, uasset, Vec::new(), ubulk)?;
         pkg.uexp = uasset.get(pkg.header_size..).ok_or("package header is larger than the file")?.to_vec();
+        pkg.detect_tag_layout();
         Ok(pkg)
     }
 
@@ -398,7 +410,7 @@ impl Package {
             None => None,
         };
         let saved_by = summary.saved_by;
-        Ok(Package {
+        let mut pkg = Package {
             path: path.to_string(),
             names,
             imports,
@@ -416,7 +428,28 @@ impl Package {
             uexp,
             ubulk,
             uptnl: None,
-        })
+        };
+        pkg.detect_tag_layout();
+        Ok(pkg)
+    }
+
+    pub(crate) fn detect_tag_layout(&mut self) {
+        if !self.is_ue5 || self.ue5_version != 0 || self.unversioned_properties || self.uexp.is_empty() {
+            return;
+        }
+        let (mut best, mut best_count) = (0, 0);
+        for version in TAG_LAYOUTS {
+            self.ue5_version = version;
+            let samples = self.exports.iter().take(TAG_LAYOUT_SAMPLES);
+            let count = samples.filter(|e| self.export_data(e).and_then(|data| read_object_header(self, e, &mut Reader::new(data))).is_ok()).count();
+            if count > best_count {
+                (best, best_count) = (version, count);
+            }
+            if count == self.exports.len().min(TAG_LAYOUT_SAMPLES) {
+                break;
+            }
+        }
+        self.ue5_version = best;
     }
 
     pub fn name(&self, index: i32, number: i32) -> Result<String> {

@@ -7,6 +7,7 @@ pub mod data_table;
 pub mod iostore;
 pub mod lazy;
 pub mod material;
+pub mod pack;
 pub mod package;
 pub mod pak;
 pub mod properties;
@@ -108,6 +109,9 @@ pub fn package_files(uasset: &Path) -> Vec<PathBuf> {
 
 pub fn read_package_files(name: &str, uasset: &Path) -> Vec<(String, Vec<u8>)> {
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    if let Some(Ok(files)) = lazy::read(uasset) {
+        return files.into_iter().filter_map(|(p, bytes)| Some((format!("{}.{}", stem, p.extension()?.to_string_lossy()), bytes))).collect();
+    }
     package_files(uasset)
         .into_iter()
         .filter_map(|p| {

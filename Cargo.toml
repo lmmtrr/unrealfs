@@ -8,6 +8,7 @@ repository = "https://github.com/lmmtrr/unrealfs"
 readme = "README.md"
 
 [dependencies]
+rayon = "1"
 aes = "0.9"
 brotli-decompressor = "6"
 flate2 = "1"

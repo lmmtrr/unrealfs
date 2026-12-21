@@ -14,6 +14,7 @@ pub mod pak;
 pub mod properties;
 pub mod reader;
 pub mod skeletal_mesh;
+pub mod sound;
 pub mod spine;
 pub mod static_mesh;
 pub mod texture;

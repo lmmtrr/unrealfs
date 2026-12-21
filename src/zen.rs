@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NAME_HASH_VERSION: u64 = 0xC164_0000;
 const CONTAINER_HEADER_SIGNATURE: u32 = 0x496F_436E;
@@ -778,11 +779,11 @@ impl IoStoreSet {
     }
 
     pub fn open(utocs: &[PathBuf]) -> Result<IoStoreSet> {
-        let (set, failures) = IoStoreSet::open_readable(utocs)?;
+        let (set, failures) = IoStoreSet::open_readable(utocs, &|_, _| {})?;
         failures.into_iter().next().map_or(Ok(set), |(_, e)| Err(e))
     }
 
-    pub fn open_readable(utocs: &[PathBuf]) -> Result<(IoStoreSet, Vec<(PathBuf, String)>)> {
+    pub fn open_readable(utocs: &[PathBuf], progress: &(dyn Fn(usize, usize) + Sync)) -> Result<(IoStoreSet, Vec<(PathBuf, String)>)> {
         let mut paths = utocs.to_vec();
         let dirs: HashSet<&Path> = utocs.iter().filter_map(|p| p.parent()).collect();
         paths.extend(dirs.into_iter().flat_map(find_global_tocs));
@@ -790,10 +791,16 @@ impl IoStoreSet {
         paths.dedup();
         let mut failures = Vec::new();
         let mut stores = Vec::new();
-        for (path, store) in paths.par_iter().map(|p| (p, IoStore::open(p))).collect::<Vec<_>>() {
+        let opened = AtomicUsize::new(0);
+        let open = |path: &PathBuf| {
+            let store = IoStore::open(path);
+            progress(opened.fetch_add(1, Ordering::Relaxed) + 1, paths.len());
+            (path.clone(), store)
+        };
+        for (path, store) in paths.par_iter().map(open).collect::<Vec<_>>() {
             match store {
                 Ok(store) => stores.push(store),
-                Err(e) => failures.push((path.clone(), e)),
+                Err(e) => failures.push((path, e)),
             }
         }
         let has_packages = stores.iter().any(|s| s.chunks.iter().any(|c| c.kind == ChunkKind::ExportBundleData.code(s.ue5)));

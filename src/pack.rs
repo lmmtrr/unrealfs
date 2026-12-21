@@ -6,6 +6,8 @@ use memmap2::Mmap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+const PROGRESS_STEP: usize = 4096;
+
 #[derive(Clone, Copy)]
 enum Place {
     Pak(u32, u32),
@@ -41,7 +43,7 @@ fn is_header(ext: &str) -> bool {
 }
 
 impl PackTree {
-    pub fn new(paks: Vec<PakFile<Mmap>>, set: Option<IoStoreSet>) -> (PackTree, PackListing) {
+    pub fn new(paks: Vec<PakFile<Mmap>>, set: Option<IoStoreSet>, progress: &dyn Fn(usize, usize)) -> (PackTree, PackListing) {
         let mut tree = PackTree { paks, set, ..PackTree::default() };
         let mut items: Vec<(String, u64, Place)> = Vec::new();
         for (i, pak) in tree.paks.iter().enumerate() {
@@ -58,7 +60,11 @@ impl PackTree {
         }
         let mut headers: HashMap<String, (Place, PackedFile)> = HashMap::new();
         let mut files: HashMap<String, PackedFile> = HashMap::new();
-        for (path, size, place) in items {
+        let total = items.len();
+        for (i, (path, size, place)) in items.into_iter().enumerate() {
+            if i % PROGRESS_STEP == 0 {
+                progress(i, total);
+            }
             let Some((stem, ext)) = crate::split_package_path(&path) else {
                 let key = normalize(&path);
                 tree.files.insert(key.clone(), place);

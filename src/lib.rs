@@ -3,6 +3,7 @@
 pub mod acl;
 pub mod animation;
 pub mod bulk;
+pub mod components;
 pub mod data_table;
 pub mod iostore;
 pub mod lazy;
@@ -20,6 +21,7 @@ pub mod unversioned;
 pub mod usmap;
 pub mod zen;
 
+use components::{place_meshes, read_components, MeshInstance};
 use animation::{read_anim_contents, read_anim_info, read_animation, read_skeleton_bones, AnimInfo, SampledAnimation};
 use material::read_material;
 use texture::{read_texture, DecodedTexture};
@@ -223,7 +225,7 @@ impl UeEnvironment {
 
     pub fn sockets(&mut self) -> Vec<Socket> {
         self.parse_pending();
-        self.packages.values().flat_map(read_sockets).collect()
+        self.packages.values().flat_map(read_sockets).filter(|s| !s.bone.is_empty()).collect()
     }
 
     pub fn meshes(&mut self) -> Vec<MeshEntry> {
@@ -295,6 +297,19 @@ impl UeEnvironment {
         read_animation(pkg, &bones).map_err(|e| format!("{}: {}", path, e))
     }
 
+    pub fn mesh_instances(&mut self, root: &str) -> Vec<MeshInstance> {
+        self.parse_pending();
+        let Some(pkg) = split_package_path(root).and_then(|(key, _)| self.packages.get(&key)) else {
+            return Vec::new();
+        };
+        let components = read_components(pkg, |p| find_package(&self.packages, p));
+        place_meshes(&components, |p| {
+            let pkg = find_package(&self.packages, p)?;
+            let is_static = !pkg.exports.iter().any(|e| pkg.export_class_name(e) == Some("SkeletalMesh"));
+            Some((pkg.path.clone(), self.meshes.get(&pkg.path)?, is_static))
+        })
+    }
+
     pub fn load_mesh(&mut self, path: &str) -> Result<&MeshData, String> {
         if !self.meshes.contains_key(path) {
             let pkg = self.packages.get(path).ok_or_else(|| format!("package {} not loaded", path))?;
@@ -304,7 +319,8 @@ impl UeEnvironment {
                 .find(|e| matches!(pkg.export_class_name(e), Some("SkeletalMesh" | "StaticMesh")))
                 .ok_or_else(|| format!("{} has no SkeletalMesh or StaticMesh export", path))?;
             if pkg.export_class_name(export) == Some("StaticMesh") {
-                let mesh = read_static_mesh(pkg, export).map_err(|e| format!("{}: {}", path, e))?;
+                let mut mesh = read_static_mesh(pkg, export).map_err(|e| format!("{}: {}", path, e))?;
+                mesh.sockets = read_sockets(pkg);
                 self.meshes.insert(path.to_string(), mesh);
                 return Ok(&self.meshes[path]);
             }

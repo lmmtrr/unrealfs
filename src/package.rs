@@ -31,6 +31,7 @@ pub struct ObjectImport {
 
 pub struct ObjectExport {
     pub class_index: i32,
+    pub super_index: i32,
     pub outer_index: i32,
     pub object_name: String,
     pub serial_size: i64,
@@ -390,7 +391,7 @@ impl Package {
         for i in 0..summary.export_count {
             r.pos = summary.export_offset.wrapping_add(i.wrapping_mul(export_entry_size)) as usize;
             let class_index = r.i32()?;
-            r.i32()?;
+            let super_index = r.i32()?;
             if summary.is_ue5 || export_entry_size >= 100 {
                 r.i32()?;
             }
@@ -402,7 +403,7 @@ impl Package {
             } else {
                 (r.i32()? as i64, r.i32()? as i64)
             };
-            exports.push(ObjectExport { class_index, outer_index, object_name, serial_size, serial_offset });
+            exports.push(ObjectExport { class_index, super_index, outer_index, object_name, serial_size, serial_offset });
         }
         let data_resources = match summary.data_resource_offset {
             Some(offset) if offset > 0 => Some(read_data_resources(&mut r, offset)?),

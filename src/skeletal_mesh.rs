@@ -89,6 +89,7 @@ pub struct Section {
     pub index_count: u32,
 }
 
+#[derive(Clone, Default)]
 pub struct MeshData {
     pub name: String,
     pub version: String,
@@ -693,7 +694,7 @@ pub fn read_skeletal_mesh(pkg: &Package, export: &ObjectExport, profile: Profile
     })
 }
 
-fn rotator_to_quat(pitch: f32, yaw: f32, roll: f32) -> [f32; 4] {
+pub(crate) fn rotator_to_quat(pitch: f32, yaw: f32, roll: f32) -> [f32; 4] {
     let half = std::f32::consts::PI / 360.0;
     let (sp, cp) = (pitch * half).sin_cos();
     let (sy, cy) = (yaw * half).sin_cos();
@@ -709,12 +710,15 @@ fn rotator_to_quat(pitch: f32, yaw: f32, roll: f32) -> [f32; 4] {
 pub fn read_sockets(pkg: &Package) -> Vec<Socket> {
     let mut sockets = Vec::new();
     for export in &pkg.exports {
-        if pkg.export_class_name(export) != Some("SkeletalMeshSocket") {
-            continue;
-        }
+        let is_static = match pkg.export_class_name(export) {
+            Some("SkeletalMeshSocket") => false,
+            Some("StaticMeshSocket") => true,
+            _ => continue,
+        };
         let Ok(data) = pkg.export_data(export) else { continue };
         let Ok(props) = read_object_header(pkg, export, &mut Reader::new(data)) else { continue };
-        let (Some(name), Some(bone)) = (prop_name(&props, "SocketName"), prop_name(&props, "BoneName")) else {
+        let bone = if is_static { Some(String::new()) } else { prop_name(&props, "BoneName") };
+        let (Some(name), Some(bone)) = (prop_name(&props, "SocketName"), bone) else {
             continue;
         };
         let loc = prop_vector(&props, "RelativeLocation").unwrap_or([0.0; 3]);

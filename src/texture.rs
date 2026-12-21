@@ -12,6 +12,14 @@ pub struct DecodedTexture {
     pub rgba: Vec<u8>,
 }
 
+pub struct TextureLayers {
+    pub width: usize,
+    pub height: usize,
+    pub format: String,
+    pub cube: bool,
+    pub images: Vec<Vec<u8>>,
+}
+
 struct Mip<'a> {
     width: usize,
     height: usize,
@@ -255,6 +263,15 @@ pub fn read_texture(pkg: &Package) -> Result<DecodedTexture> {
 }
 
 pub fn read_texture_export(pkg: &Package, export: &ObjectExport) -> Result<DecodedTexture> {
+    let mut layers = read_layers(pkg, export, 1)?;
+    Ok(DecodedTexture { width: layers.width, height: layers.height, format: layers.format, rgba: layers.images.remove(0) })
+}
+
+pub fn read_texture_layers(pkg: &Package, export: &ObjectExport) -> Result<TextureLayers> {
+    read_layers(pkg, export, usize::MAX)
+}
+
+fn read_layers(pkg: &Package, export: &ObjectExport, limit: usize) -> Result<TextureLayers> {
     let data = pkg.export_data(export)?;
     let mut r = Reader::new(data);
     read_object_header(pkg, export, &mut r)?;
@@ -309,8 +326,29 @@ pub fn read_texture_export(pkg: &Package, export: &ObjectExport) -> Result<Decod
         .iter()
         .find(|m| m.data.is_some())
         .ok_or("no mip data available (is the .ubulk file missing?)")?;
-    let slices = if packed >> 31 != 0 { 6 } else { (packed & 0x3fff_ffff).max(1) as usize };
-    let data = mip.data.unwrap();
-    let rgba = decode_pixels(&format, &data[..data.len() / slices], mip.width, mip.height)?;
-    Ok(DecodedTexture { width: mip.width, height: mip.height, format, rgba })
+    let cube = packed >> 31 != 0;
+    let slices = if cube { 6 } else { (packed & 0x3fff_ffff).max(1) as usize };
+    let images = split_slices(mip.data.unwrap(), slices)?.take(limit).map(|part| decode_pixels(&format, part, mip.width, mip.height)).collect::<Result<Vec<_>>>()?;
+    Ok(TextureLayers { width: mip.width, height: mip.height, format, cube, images })
+}
+
+fn split_slices(data: &[u8], slices: usize) -> Result<impl Iterator<Item = &[u8]>> {
+    let size = data.len() / slices;
+    if size == 0 {
+        return Err("texture mip has no data".into());
+    }
+    Ok(data.chunks_exact(size).take(slices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slices_share_the_mip_evenly() {
+        let data = [1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(split_slices(&data, 3).unwrap().collect::<Vec<_>>(), [[1, 2], [3, 4], [5, 6]]);
+        assert_eq!(split_slices(&data, 1).unwrap().collect::<Vec<_>>(), [&data[..]]);
+        assert!(split_slices(&data, 8).is_err());
+    }
 }

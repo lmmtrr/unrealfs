@@ -3,7 +3,7 @@ use crate::bulk::read_bulk_data;
 use crate::package::Package;
 use crate::properties::{read_object_header, read_tagged_properties, PropValue};
 use crate::reader::{Reader, Result};
-use crate::skeletal_mesh::{convert_vector, read_reference_skeleton, UNIT_SCALE};
+use crate::skeletal_mesh::{convert_vector, read_reference_skeleton, Bone, UNIT_SCALE};
 use serde::Serialize;
 
 #[derive(Serialize, Clone)]
@@ -75,10 +75,14 @@ fn info_from_props(pkg: &Package, name: &str, props: &crate::properties::Propert
 }
 
 pub fn read_skeleton_bones(pkg: &Package) -> Result<Vec<String>> {
+    Ok(read_skeleton_pose(pkg)?.into_iter().map(|b| b.name).collect())
+}
+
+pub fn read_skeleton_pose(pkg: &Package) -> Result<Vec<Bone>> {
     let export = find_export(pkg, "Skeleton")?;
     let mut r = Reader::new(pkg.export_data(export)?);
     read_object_header(pkg, export, &mut r)?;
-    Ok(read_reference_skeleton(pkg, &mut r)?.into_iter().map(|b| b.name).collect())
+    read_reference_skeleton(pkg, &mut r)
 }
 
 struct Compressed {

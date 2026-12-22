@@ -5,9 +5,13 @@ pub mod animation;
 pub mod bulk;
 pub mod components;
 pub mod data_table;
+pub mod ground;
 pub mod iostore;
+pub mod landscape;
 pub mod lazy;
+pub mod level;
 pub mod material;
+pub mod montage;
 pub mod pack;
 pub mod package;
 pub mod pak;
@@ -22,15 +26,20 @@ pub mod unversioned;
 pub mod usmap;
 pub mod zen;
 
-use components::{place_meshes, read_components, MeshInstance};
-use animation::{read_anim_contents, read_anim_info, read_animation, read_skeleton_bones, AnimInfo, SampledAnimation};
-use material::read_material;
+use level::{is_level, level_instances, Level, LevelPart};
+use components::{place_meshes, read_components, MeshInstance, Transform};
+use animation::{read_anim_contents, read_anim_info, read_animation, read_skeleton_bones, read_skeleton_pose, AnimInfo, SampledAnimation};
+use ground::{extent, read_layer_name, read_patches, Ground};
+use material::{read_material, MaterialInfo, TextureParam};
+use montage::{join_montage, montage_info, read_montage, sequence_rate, Montage, Part, Segment};
+use landscape::TEXTURE_REPEAT_QUADS;
 use texture::{read_texture, DecodedTexture};
 use package::Package;
 use serde::Serialize;
-use skeletal_mesh::{read_morph_targets, read_physics_bodies, read_skeletal_mesh, read_sockets, MeshData, Profile, Socket};
+use skeletal_mesh::{read_morph_targets, read_physics_bodies, read_skeletal_mesh, read_sockets, Bone, MeshData, Profile, Socket};
 use static_mesh::read_static_mesh;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use usmap::Mappings;
@@ -55,6 +64,7 @@ pub struct AnimEntry {
     pub path: String,
     pub has_bone_tracks: bool,
     pub curves: Vec<String>,
+    pub segments: usize,
     #[serde(flatten)]
     pub info: AnimInfo,
 }
@@ -147,6 +157,8 @@ pub struct UeEnvironment {
     packages: BTreeMap<String, Package>,
     errors: Vec<String>,
     meshes: HashMap<String, MeshData>,
+    landscapes: Vec<String>,
+    grounds: HashMap<String, Ground>,
     last_profile: Option<Profile>,
     mappings: Option<Arc<Mappings>>,
 }
@@ -249,6 +261,10 @@ impl UeEnvironment {
 
     pub fn material_info(&mut self, game_path: &str) -> Option<material::MaterialInfo> {
         self.parse_pending();
+        if let Some(ground) = self.grounds.get(game_path) {
+            let textures = vec![TextureParam { name: "BaseColor".to_string(), texture: game_path.to_string() }];
+            return Some(MaterialInfo { textures, ..ground.info.clone() });
+        }
         let packages = &self.packages;
         find_package(packages, game_path).and_then(|pkg| read_material(pkg, |p| find_package(packages, p)))
     }
@@ -260,6 +276,10 @@ impl UeEnvironment {
 
     pub fn texture(&mut self, game_path: &str) -> Result<DecodedTexture, String> {
         self.parse_pending();
+        if let Some(ground) = self.grounds.get(game_path) {
+            let load = |p: &str| read_texture(find_package(&self.packages, p)?).ok();
+            return ground.paint(load).ok_or_else(|| format!("{}: a layer texture is missing", game_path));
+        }
         let pkg = find_package(&self.packages, game_path).ok_or_else(|| format!("{} is not loaded", game_path))?;
         read_texture(pkg).map_err(|e| format!("{}: {}", game_path, e))
     }
@@ -269,11 +289,52 @@ impl UeEnvironment {
         self.packages
             .iter()
             .filter_map(|(path, pkg)| {
+                if let Some(montage) = read_montage(pkg) {
+                    return self.montage_entry(path, montage);
+                }
                 let info = read_anim_info(pkg).ok()?;
                 let (has_bone_tracks, curves) = read_anim_contents(pkg).unwrap_or_default();
-                Some(AnimEntry { path: path.clone(), has_bone_tracks, curves, info })
+                Some(AnimEntry { path: path.clone(), has_bone_tracks, curves, segments: 0, info })
             })
             .collect()
+    }
+
+    fn montage_sources(&self, montage: &Montage) -> Vec<(Segment, &Package)> {
+        let resolve = |s: &Segment| {
+            let pkg = find_package(&self.packages, &s.animation)?;
+            read_anim_info(pkg).ok()?;
+            Some((Segment { rate: s.rate * sequence_rate(pkg), ..s.clone() }, pkg))
+        };
+        montage.segments.iter().filter_map(resolve).collect()
+    }
+
+    fn montage_entry(&self, path: &str, montage: Montage) -> Option<AnimEntry> {
+        let sources = self.montage_sources(&montage);
+        let infos: Vec<AnimInfo> = sources.iter().map(|(_, pkg)| read_anim_info(pkg)).collect::<Result<_, _>>().ok()?;
+        let info = montage_info(&montage.name, montage.skeleton, &sources.iter().map(|s| &s.0).zip(&infos).collect::<Vec<_>>()).ok()?;
+        let contents: Vec<_> = sources.iter().filter_map(|(_, pkg)| read_anim_contents(pkg)).collect();
+        let mut curves: Vec<String> = contents.iter().flat_map(|c| c.1.iter().cloned()).collect();
+        curves.sort();
+        curves.dedup();
+        Some(AnimEntry { path: path.to_string(), has_bone_tracks: contents.iter().any(|c| c.0), curves, segments: sources.len(), info })
+    }
+
+    fn sample_montage(&self, montage: Montage) -> Result<SampledAnimation, String> {
+        let mut parts = Vec::new();
+        for (segment, pkg) in self.montage_sources(&montage) {
+            let skeleton = read_anim_info(pkg)?.skeleton.or_else(|| montage.skeleton.clone()).ok_or("animation has no skeleton")?;
+            let source = read_animation(pkg, &self.skeleton_bone_names(&skeleton)?).map_err(|e| format!("{}: {}", segment.animation, e))?;
+            parts.push(Part { segment, source });
+        }
+        let rest = montage.skeleton.as_deref().map(|s| self.skeleton_pose(s)).unwrap_or_default();
+        join_montage(&montage.name, montage.skeleton, &parts, &rest)
+    }
+
+    fn skeleton_pose(&self, skeleton: &str) -> Vec<Bone> {
+        let wanted = skeleton.rsplit('/').next();
+        let mesh = self.meshes.values().find(|m| m.skeleton.as_deref().and_then(|s| s.rsplit(['/', '.']).next()) == wanted);
+        let own = || find_package(&self.packages, skeleton).and_then(|pkg| read_skeleton_pose(pkg).ok());
+        mesh.map(|m| m.bones.clone()).or_else(own).unwrap_or_default()
     }
 
     fn skeleton_bone_names(&self, skeleton: &str) -> Result<Vec<String>, String> {
@@ -291,6 +352,9 @@ impl UeEnvironment {
     pub fn sample_animation(&mut self, path: &str) -> Result<SampledAnimation, String> {
         self.parse_pending();
         let pkg = self.packages.get(path).ok_or_else(|| format!("package {} not loaded", path))?;
+        if let Some(montage) = read_montage(pkg) {
+            return self.sample_montage(montage);
+        }
         let info = read_anim_info(pkg)?;
         let skeleton = info.skeleton.as_deref().ok_or("animation has no skeleton")?;
         let bones = self.skeleton_bone_names(skeleton)?;
@@ -300,6 +364,9 @@ impl UeEnvironment {
 
     pub fn mesh_instances(&mut self, root: &str) -> Vec<MeshInstance> {
         self.parse_pending();
+        if let Some(instances) = self.level_instances(root) {
+            return instances;
+        }
         let Some(pkg) = split_package_path(root).and_then(|(key, _)| self.packages.get(&key)) else {
             return Vec::new();
         };
@@ -309,6 +376,61 @@ impl UeEnvironment {
             let is_static = !pkg.exports.iter().any(|e| pkg.export_class_name(e) == Some("SkeletalMesh"));
             Some((pkg.path.clone(), self.meshes.get(&pkg.path)?, is_static))
         })
+    }
+
+    fn level_of(&self, root: &str) -> Option<Level> {
+        let pkg = split_package_path(root).and_then(|(key, _)| self.packages.get(&key)).filter(|p| is_level(p))?;
+        let found = RefCell::new(HashMap::new());
+        Some(Level::read(pkg, |p| *found.borrow_mut().entry(p.to_string()).or_insert_with(|| find_package(&self.packages, p))))
+    }
+
+    pub fn level_meshes(&mut self, root: &str) -> Option<HashSet<String>> {
+        self.parse_pending();
+        let level = self.level_of(root)?;
+        let used: HashSet<&str> = level.meshes().collect();
+        Some(used.into_iter().filter_map(|p| Some(find_package(&self.packages, p)?.path.clone())).collect())
+    }
+
+    pub fn load_landscapes(&mut self, root: &str) -> Vec<MeshEntry> {
+        self.parse_pending();
+        let Some(mut level) = self.level_of(root) else { return Vec::new() };
+        let Some((key, _)) = split_package_path(root) else { return Vec::new() };
+        let grounds = level.landscapes(&self.packages[&key], |p| find_package(&self.packages, p));
+        let mut out = Vec::new();
+        for mut mesh in grounds {
+            let path = format!("{}:{}", key, mesh.name);
+            if let Some(ground) = self.ground_of(&key, &mesh) {
+                let ((left, top), (across, down)) = extent(&ground.patches);
+                for uv in mesh.uvs.chunks_exact_mut(2) {
+                    uv[0] = (uv[0] * TEXTURE_REPEAT_QUADS - left as f32) / across as f32;
+                    uv[1] = (uv[1] * TEXTURE_REPEAT_QUADS - top as f32) / down as f32;
+                }
+                mesh.materials[0].material = Some(path.clone());
+                self.grounds.insert(path.clone(), ground);
+            }
+            out.push(MeshEntry { path: path.clone(), name: mesh.name.clone(), is_static: true });
+            self.landscapes.push(path.clone());
+            self.meshes.insert(path, mesh);
+        }
+        out
+    }
+
+    fn ground_of(&self, key: &str, mesh: &MeshData) -> Option<Ground> {
+        let find = |p: &str| find_package(&self.packages, p);
+        let info = read_material(find(mesh.materials.first()?.material.as_deref()?)?, find)?;
+        let ground = Ground::new(read_patches(&self.packages[key], &mesh.name, |p| read_layer_name(find(p)?))?, info)?;
+        ground.tiles.values().all(|t| find(&t.texture).is_some()).then_some(ground)
+    }
+
+    fn level_instances(&self, root: &str) -> Option<Vec<MeshInstance>> {
+        let level = self.level_of(root)?;
+        let found = RefCell::new(HashMap::new());
+        let mut parts = level.place(|p| {
+            let path: Option<String> = found.borrow_mut().entry(p.to_string()).or_insert_with(|| find_package(&self.packages, p).map(|pkg| pkg.path.clone())).clone();
+            path.and_then(|path| self.meshes.get(&path).map(|mesh| (path, mesh)))
+        });
+        parts.extend(self.landscapes.iter().map(|path| LevelPart { path: path.clone(), materials: Vec::new(), transforms: vec![Transform::IDENTITY] }));
+        Some(level_instances(parts, |path| self.meshes.get(path).is_some_and(|m| m.bones.is_empty())))
     }
 
     pub fn load_mesh(&mut self, path: &str) -> Result<&MeshData, String> {

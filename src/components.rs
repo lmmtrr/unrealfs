@@ -1,7 +1,7 @@
 use crate::package::{ObjectExport, Package};
 use crate::properties::{prop_bool, prop_name, prop_object, prop_vector, read_object_header, PropValue, Properties};
 use crate::reader::Reader;
-use crate::skeletal_mesh::{convert_vector, rotator_to_quat, MeshData, UNIT_SCALE};
+use crate::skeletal_mesh::{convert_vector, rotator_to_quat, MaterialSlot, MeshData, UNIT_SCALE};
 use serde::Serialize;
 
 const MAX_DEPTH: usize = 64;
@@ -26,6 +26,10 @@ impl Transform {
             rotation: multiply(self.rotation, child.rotation),
             scale: std::array::from_fn(|i| self.scale[i] * child.scale[i]),
         }
+    }
+
+    pub fn point(&self, at: [f32; 3]) -> [f32; 3] {
+        self.then(&Transform { translation: at, ..Transform::IDENTITY }).translation
     }
 
     pub fn relative_to(&self, base: &Transform) -> Transform {
@@ -72,16 +76,17 @@ fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 pub struct Component {
     name: String,
     parent: Option<String>,
-    socket: Option<String>,
+    pub(crate) socket: Option<String>,
     location: Option<[f32; 3]>,
     rotation: Option<[f32; 3]>,
     scale: Option<[f32; 3]>,
-    mesh: Option<Option<String>>,
-    hidden: Option<bool>,
+    pub(crate) mesh: Option<Option<String>>,
+    pub(crate) hidden: Option<bool>,
+    pub(crate) materials: Option<Vec<Option<String>>>,
 }
 
 impl Component {
-    fn transform(&self) -> Transform {
+    pub(crate) fn transform(&self) -> Transform {
         let location = self.location.unwrap_or_default();
         let [pitch, yaw, roll] = self.rotation.unwrap_or_default();
         let scale = self.scale.unwrap_or([1.0; 3]);
@@ -94,7 +99,7 @@ impl Component {
         }
     }
 
-    fn read(pkg: &Package, name: &str, props: &Properties) -> Component {
+    pub(crate) fn read(pkg: &Package, name: &str, props: &Properties) -> Component {
         let flag = |key: &str| props.contains_key(key).then(|| prop_bool(props, key));
         let hidden = match (flag("bVisible"), flag("bHiddenInGame")) {
             (None, None) => None,
@@ -107,6 +112,10 @@ impl Component {
                 _ => None,
             })
             .reduce(|a, b| a.or(b));
+        let materials = match props.get("OverrideMaterials") {
+            Some(PropValue::Array(items)) => Some(items.iter().map(|v| if let PropValue::Object(i) = v { pkg.import_path(*i) } else { None }).collect()),
+            _ => None,
+        };
         Component {
             name: name.to_string(),
             parent: pkg.object_name(prop_object(props, "AttachParent")).map(component_name),
@@ -116,10 +125,11 @@ impl Component {
             scale: prop_vector(props, "RelativeScale3D"),
             mesh,
             hidden,
+            materials,
         }
     }
 
-    fn overlay(&mut self, over: Component) {
+    pub(crate) fn overlay(&mut self, over: Component) {
         self.parent = over.parent.or(self.parent.take());
         self.socket = over.socket.or(self.socket.take());
         self.location = over.location.or(self.location);
@@ -127,6 +137,7 @@ impl Component {
         self.scale = over.scale.or(self.scale);
         self.mesh = over.mesh.or(self.mesh.take());
         self.hidden = over.hidden.or(self.hidden);
+        self.materials = over.materials.or(self.materials.take());
     }
 }
 
@@ -138,11 +149,11 @@ fn socket_name(props: &Properties, key: &str) -> Option<String> {
     prop_name(props, key).filter(|n| !n.is_empty() && n != "None")
 }
 
-fn read_props(pkg: &Package, export: &ObjectExport) -> Option<Properties> {
+pub(crate) fn read_props(pkg: &Package, export: &ObjectExport) -> Option<Properties> {
     read_object_header(pkg, export, &mut Reader::new(pkg.export_data(export).ok()?)).ok()
 }
 
-fn export_at(pkg: &Package, index: i32) -> Option<&ObjectExport> {
+pub(crate) fn export_at(pkg: &Package, index: i32) -> Option<&ObjectExport> {
     pkg.exports.get(usize::try_from(index).ok()?.checked_sub(1)?)
 }
 
@@ -244,6 +255,15 @@ pub struct MeshInstance {
     pub key: String,
     pub path: String,
     pub placement: Option<Placement>,
+    pub copies: Vec<Transform>,
+    pub materials: Vec<Option<String>>,
+}
+
+impl MeshInstance {
+    pub fn dress(&self, slots: &[MaterialSlot]) -> Vec<MaterialSlot> {
+        let worn = |(i, slot): (usize, &MaterialSlot)| MaterialSlot { material: self.materials.get(i).cloned().flatten().or_else(|| slot.material.clone()), ..slot.clone() };
+        slots.iter().enumerate().map(worn).collect()
+    }
 }
 
 struct Resolved {
@@ -333,7 +353,8 @@ pub fn place_meshes<'a>(components: &'a [Component], load: impl Fn(&str) -> Opti
                     (!transform.near(&Transform::IDENTITY)).then_some(Placement { host: None, bone: None, transform })
                 }
             });
-            MeshInstance { key, path: tree.meshes[i].as_ref().unwrap().0.clone(), placement }
+            let materials = components[i].materials.clone().unwrap_or_default();
+            MeshInstance { key, path: tree.meshes[i].as_ref().unwrap().0.clone(), placement, copies: Vec::new(), materials }
         })
         .collect()
 }
@@ -433,6 +454,15 @@ mod tests {
             component("Lost", Some("Nowhere"), Some("head"), [5.0; 3], Some("lost")),
         ];
         assert!(place(&list).iter().all(|p| p.placement.is_none()));
+    }
+
+    #[test]
+    fn override_materials_replace_the_slots_they_name() {
+        let mut sword = component("Sword", None, None, [0.0; 3], Some("sword"));
+        sword.materials = Some(vec![None, Some("gold".into())]);
+        let slot = |name: &str| MaterialSlot { slot_name: name.into(), material: Some("iron".into()) };
+        let dressed = place(&[sword])[0].dress(&[slot("grip"), slot("blade"), slot("gem")]);
+        assert_eq!(dressed.iter().map(|s| s.material.as_deref().unwrap()).collect::<Vec<_>>(), ["iron", "gold", "iron"]);
     }
 
     #[test]

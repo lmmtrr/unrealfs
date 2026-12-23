@@ -1,4 +1,5 @@
 use crate::components::{export_at, read_props, Component, MeshInstance, Placement, Transform};
+use crate::fog::{is_fog, read_fog, LevelFog};
 use crate::landscape::{landscape_roots, read_landscapes};
 use crate::light::{light_kind, read_light, LevelLight, LightKind, DEFAULT_CHANNELS};
 use crate::package::{ObjectExport, Package};
@@ -245,20 +246,30 @@ impl Level {
         read_landscapes(pkg, |root| self.world(root, &|_| None))
     }
 
+    fn shown<'a>(&mut self, pkg: &'a Package, index: i32, find: &impl Fn(&str) -> Option<&'a Package>) -> Option<(Transform, Vec<Properties>)> {
+        self.add(pkg, index, find);
+        let export = export_at(pkg, index)?;
+        if self.nodes.get(&index)?.component.hidden == Some(true) || actor_hidden(pkg, export) {
+            return None;
+        }
+        let props = lineage(pkg, export, find).iter().map(|(pkg, export)| read_props(pkg, export).unwrap_or_default()).collect();
+        Some((self.world(index, &|_| None), props))
+    }
+
+    pub fn fog<'a>(&mut self, pkg: &'a Package, find: impl Fn(&str) -> Option<&'a Package>) -> Option<LevelFog> {
+        let found: Vec<i32> = (1..).zip(&pkg.exports).filter(|(_, e)| pkg.export_class_name(e).is_some_and(is_fog)).map(|(i, _)| i).collect();
+        found.into_iter().find_map(|index| self.shown(pkg, index, &find).and_then(|(place, props)| read_fog(&props, &place)))
+    }
+
     pub fn lights<'a>(&mut self, pkg: &'a Package, find: impl Fn(&str) -> Option<&'a Package>) -> Vec<LevelLight> {
         let mut out = Vec::new();
         for (i, export) in pkg.exports.iter().enumerate() {
             let Some(kind) = pkg.export_class_name(export).and_then(light_kind) else { continue };
             let index = i as i32 + 1;
-            self.add(pkg, index, &find);
-            if self.nodes.get(&index).is_none_or(|n| n.component.hidden == Some(true)) || actor_hidden(pkg, export) {
-                continue;
-            }
-            let chain = lineage(pkg, export, &find);
-            let props: Vec<Properties> = chain.iter().map(|(pkg, export)| read_props(pkg, export).unwrap_or_default()).collect();
-            let Some(mut light) = read_light(kind, &props, &self.world(index, &|_| None)) else { continue };
+            let Some((place, props)) = self.shown(pkg, index, &find) else { continue };
+            let Some(mut light) = read_light(kind, &props, &place) else { continue };
             if kind == LightKind::Sky {
-                light.cubemap = chain.iter().zip(&props).find_map(|((pkg, _), props)| match props.get("Cubemap") {
+                light.cubemap = lineage(pkg, export, &find).iter().zip(&props).find_map(|((pkg, _), props)| match props.get("Cubemap") {
                     Some(PropValue::Object(i)) => pkg.import_path(*i),
                     _ => None,
                 });

@@ -6,6 +6,7 @@ pub mod blend_space;
 pub mod bulk;
 pub mod components;
 pub mod data_table;
+pub mod fog;
 pub mod ground;
 pub mod iostore;
 pub mod landscape;
@@ -29,6 +30,7 @@ pub mod usmap;
 pub mod zen;
 
 use level::{is_level, level_instances, Level, LevelPart};
+use fog::LevelFog;
 use light::{read_sky, LevelLight, LightKind, DEFAULT_CHANNELS};
 use components::{place_meshes, read_components, MeshInstance, Transform};
 use animation::{read_anim_contents, read_anim_info, read_animation, read_skeleton_bones, read_skeleton_pose, AnimInfo, SampledAnimation};
@@ -464,6 +466,13 @@ impl UeEnvironment {
             self.meshes.insert(path, mesh);
         }
         out
+    }
+
+    pub fn level_fog(&mut self, root: &str) -> Option<LevelFog> {
+        self.parse_pending();
+        let mut level = self.level_of(root)?;
+        let (key, _) = split_package_path(root)?;
+        level.fog(&self.packages[&key], |p| find_package(&self.packages, p))
     }
 
     pub fn level_lights(&mut self, root: &str) -> Vec<LevelLight> {

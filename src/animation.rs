@@ -22,6 +22,7 @@ pub struct SampledAnimation {
     pub samples: Vec<f32>,
     pub curves: Vec<String>,
     pub curve_samples: Vec<f32>,
+    pub loop_frame: Option<u32>,
 }
 
 const ACF_NONE: u8 = 0;
@@ -994,7 +995,7 @@ pub fn read_animation(pkg: &Package, skeleton_bones: &[String]) -> Result<Sample
     let fps = if info.length > 0.0 && frames > 1 { (frames - 1) as f32 / info.length } else { 30.0 };
     let curve_samples = sample_curves(&compressed.curves, frames, fps).unwrap_or_default();
     let curves = if curve_samples.is_empty() { Vec::new() } else { compressed.curves.names.clone() };
-    Ok(SampledAnimation { info, bones, channels, samples, curves, curve_samples })
+    Ok(SampledAnimation { info, bones, channels, samples, curves, curve_samples, loop_frame: None })
 }
 
 fn sample_curves(curves: &CompressedCurves, frames: usize, fps: f32) -> Result<Vec<f32>> {

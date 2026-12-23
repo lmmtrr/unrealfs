@@ -2,6 +2,7 @@
 
 pub mod acl;
 pub mod animation;
+pub mod blend_space;
 pub mod bulk;
 pub mod components;
 pub mod data_table;
@@ -29,9 +30,10 @@ pub mod zen;
 use level::{is_level, level_instances, Level, LevelPart};
 use components::{place_meshes, read_components, MeshInstance, Transform};
 use animation::{read_anim_contents, read_anim_info, read_animation, read_skeleton_bones, read_skeleton_pose, AnimInfo, SampledAnimation};
+use blend_space::{blend, blend_info, read_blend_space, BlendAxis, BlendPart, BlendSample, BlendSpace};
 use ground::{extent, read_layer_name, read_patches, Ground};
 use material::{read_material, MaterialInfo, TextureParam};
-use montage::{join_montage, montage_info, read_montage, sequence_rate, Montage, Part, Segment};
+use montage::{join_montage, montage_info, montage_length, read_montage, sequence_rate, Choice, Montage, Part, Segment};
 use landscape::TEXTURE_REPEAT_QUADS;
 use texture::{read_texture, DecodedTexture};
 use package::Package;
@@ -65,8 +67,18 @@ pub struct AnimEntry {
     pub has_bone_tracks: bool,
     pub curves: Vec<String>,
     pub segments: usize,
+    pub axes: Vec<BlendAxis>,
+    pub choices: Vec<Choice>,
     #[serde(flatten)]
     pub info: AnimInfo,
+}
+
+fn joint_contents<'a>(sources: impl Iterator<Item = &'a Package>) -> (bool, Vec<String>) {
+    let contents: Vec<_> = sources.filter_map(read_anim_contents).collect();
+    let mut curves: Vec<String> = contents.iter().flat_map(|c| c.1.iter().cloned()).collect();
+    curves.sort();
+    curves.dedup();
+    (contents.iter().any(|c| c.0), curves)
 }
 
 fn split_package_path(path: &str) -> Option<(String, &'static str)> {
@@ -292,42 +304,76 @@ impl UeEnvironment {
                 if let Some(montage) = read_montage(pkg) {
                     return self.montage_entry(path, montage);
                 }
+                if let Some(space) = read_blend_space(pkg) {
+                    return self.blend_entry(path, space);
+                }
                 let info = read_anim_info(pkg).ok()?;
                 let (has_bone_tracks, curves) = read_anim_contents(pkg).unwrap_or_default();
-                Some(AnimEntry { path: path.clone(), has_bone_tracks, curves, segments: 0, info })
+                Some(AnimEntry { path: path.clone(), has_bone_tracks, curves, segments: 0, axes: Vec::new(), choices: Vec::new(), info })
             })
             .collect()
     }
 
-    fn montage_sources(&self, montage: &Montage) -> Vec<(Segment, &Package)> {
+    fn montage_sources(&self, montage: &Montage, slot: usize) -> Vec<(Segment, &Package)> {
         let resolve = |s: &Segment| {
             let pkg = find_package(&self.packages, &s.animation)?;
             read_anim_info(pkg).ok()?;
             Some((Segment { rate: s.rate * sequence_rate(pkg), ..s.clone() }, pkg))
         };
-        montage.segments.iter().filter_map(resolve).collect()
+        let order = montage.slots.get(slot).into_iter().chain(&montage.slots);
+        order.map(|s| s.segments.iter().filter_map(resolve).collect::<Vec<_>>()).find(|s| !s.is_empty()).unwrap_or_default()
     }
 
     fn montage_entry(&self, path: &str, montage: Montage) -> Option<AnimEntry> {
-        let sources = self.montage_sources(&montage);
+        let sources = self.montage_sources(&montage, 0);
+        let flow = montage.flow(&[], montage_length(sources.iter().map(|s| &s.0)));
+        let choices = montage.choices();
         let infos: Vec<AnimInfo> = sources.iter().map(|(_, pkg)| read_anim_info(pkg)).collect::<Result<_, _>>().ok()?;
-        let info = montage_info(&montage.name, montage.skeleton, &sources.iter().map(|s| &s.0).zip(&infos).collect::<Vec<_>>()).ok()?;
-        let contents: Vec<_> = sources.iter().filter_map(|(_, pkg)| read_anim_contents(pkg)).collect();
-        let mut curves: Vec<String> = contents.iter().flat_map(|c| c.1.iter().cloned()).collect();
-        curves.sort();
-        curves.dedup();
-        Some(AnimEntry { path: path.to_string(), has_bone_tracks: contents.iter().any(|c| c.0), curves, segments: sources.len(), info })
+        let info = montage_info(&montage.name, montage.skeleton, &sources.iter().map(|s| &s.0).zip(&infos).collect::<Vec<_>>(), &flow).ok()?;
+        let (has_bone_tracks, curves) = joint_contents(sources.iter().map(|s| s.1));
+        Some(AnimEntry { path: path.to_string(), has_bone_tracks, curves, segments: sources.len(), axes: Vec::new(), choices, info })
     }
 
-    fn sample_montage(&self, montage: Montage) -> Result<SampledAnimation, String> {
+    fn blend_source(&self, sample: &BlendSample) -> Option<(f32, &Package)> {
+        let pkg = find_package(&self.packages, &sample.animation)?;
+        read_anim_info(pkg).ok()?;
+        Some((sample.rate * sequence_rate(pkg), pkg))
+    }
+
+    fn blend_entry(&self, path: &str, space: BlendSpace) -> Option<AnimEntry> {
+        let mut seen = HashSet::new();
+        let sources: Vec<_> = space.samples.iter().filter(|s| seen.insert(&s.animation)).filter_map(|s| self.blend_source(s)).collect();
+        let infos: Vec<AnimInfo> = sources.iter().map(|(_, pkg)| read_anim_info(pkg)).collect::<Result<_, _>>().ok()?;
+        let info = blend_info(&space.name, space.skeleton, &sources.iter().zip(&infos).map(|(s, i)| (1.0, s.0, i)).collect::<Vec<_>>()).ok()?;
+        let (has_bone_tracks, curves) = joint_contents(sources.iter().map(|s| s.1));
+        Some(AnimEntry { path: path.to_string(), has_bone_tracks, curves, segments: sources.len(), axes: space.axes, choices: Vec::new(), info })
+    }
+
+    fn sample_blend(&self, space: BlendSpace, at: &[f32]) -> Result<SampledAnimation, String> {
         let mut parts = Vec::new();
-        for (segment, pkg) in self.montage_sources(&montage) {
-            let skeleton = read_anim_info(pkg)?.skeleton.or_else(|| montage.skeleton.clone()).ok_or("animation has no skeleton")?;
-            let source = read_animation(pkg, &self.skeleton_bone_names(&skeleton)?).map_err(|e| format!("{}: {}", segment.animation, e))?;
+        for (i, weight) in space.weights(at) {
+            let Some((rate, pkg)) = self.blend_source(&space.samples[i]) else { continue };
+            parts.push(BlendPart { weight, rate, source: self.sample_source(pkg, &space.skeleton)? });
+        }
+        let rest = space.skeleton.as_deref().map(|s| self.skeleton_pose(s)).unwrap_or_default();
+        blend(&space.name, space.skeleton, &parts, &rest)
+    }
+
+    fn sample_source(&self, pkg: &Package, fallback: &Option<String>) -> Result<SampledAnimation, String> {
+        let info = read_anim_info(pkg)?;
+        let skeleton = info.skeleton.or_else(|| fallback.clone()).ok_or("animation has no skeleton")?;
+        read_animation(pkg, &self.skeleton_bone_names(&skeleton)?).map_err(|e| format!("{}: {}", info.name, e))
+    }
+
+    fn sample_montage(&self, montage: Montage, at: &[f32]) -> Result<SampledAnimation, String> {
+        let mut parts = Vec::new();
+        for (segment, pkg) in self.montage_sources(&montage, montage.slot(at)) {
+            let source = self.sample_source(pkg, &montage.skeleton)?;
             parts.push(Part { segment, source });
         }
         let rest = montage.skeleton.as_deref().map(|s| self.skeleton_pose(s)).unwrap_or_default();
-        join_montage(&montage.name, montage.skeleton, &parts, &rest)
+        let flow = montage.flow(at, montage_length(parts.iter().map(|p| &p.segment)));
+        join_montage(&montage.name, montage.skeleton, &parts, &flow, &rest)
     }
 
     fn skeleton_pose(&self, skeleton: &str) -> Vec<Bone> {
@@ -349,11 +395,14 @@ impl UeEnvironment {
             .ok_or_else(|| format!("skeleton {} is not loaded", wanted))
     }
 
-    pub fn sample_animation(&mut self, path: &str) -> Result<SampledAnimation, String> {
+    pub fn sample_animation(&mut self, path: &str, at: &[f32]) -> Result<SampledAnimation, String> {
         self.parse_pending();
         let pkg = self.packages.get(path).ok_or_else(|| format!("package {} not loaded", path))?;
         if let Some(montage) = read_montage(pkg) {
-            return self.sample_montage(montage);
+            return self.sample_montage(montage, at);
+        }
+        if let Some(space) = read_blend_space(pkg) {
+            return self.sample_blend(space, at);
         }
         let info = read_anim_info(pkg)?;
         let skeleton = info.skeleton.as_deref().ok_or("animation has no skeleton")?;

@@ -1,3 +1,4 @@
+use crate::light::{read_channels, DEFAULT_CHANNELS};
 use crate::package::{ObjectExport, Package};
 use crate::properties::{prop_bool, prop_name, prop_object, prop_vector, read_object_header, PropValue, Properties};
 use crate::reader::Reader;
@@ -83,6 +84,7 @@ pub struct Component {
     pub(crate) mesh: Option<Option<String>>,
     pub(crate) hidden: Option<bool>,
     pub(crate) materials: Option<Vec<Option<String>>>,
+    pub(crate) channels: Option<u8>,
 }
 
 impl Component {
@@ -126,6 +128,7 @@ impl Component {
             mesh,
             hidden,
             materials,
+            channels: read_channels(props),
         }
     }
 
@@ -138,6 +141,7 @@ impl Component {
         self.mesh = over.mesh.or(self.mesh.take());
         self.hidden = over.hidden.or(self.hidden);
         self.materials = over.materials.or(self.materials.take());
+        self.channels = over.channels.or(self.channels);
     }
 }
 
@@ -257,6 +261,7 @@ pub struct MeshInstance {
     pub placement: Option<Placement>,
     pub copies: Vec<Transform>,
     pub materials: Vec<Option<String>>,
+    pub channels: u8,
 }
 
 impl MeshInstance {
@@ -354,7 +359,7 @@ pub fn place_meshes<'a>(components: &'a [Component], load: impl Fn(&str) -> Opti
                 }
             });
             let materials = components[i].materials.clone().unwrap_or_default();
-            MeshInstance { key, path: tree.meshes[i].as_ref().unwrap().0.clone(), placement, copies: Vec::new(), materials }
+            MeshInstance { key, path: tree.meshes[i].as_ref().unwrap().0.clone(), placement, copies: Vec::new(), materials, channels: components[i].channels.unwrap_or(DEFAULT_CHANNELS) }
         })
         .collect()
 }

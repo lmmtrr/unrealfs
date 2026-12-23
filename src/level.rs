@@ -1,7 +1,8 @@
 use crate::components::{export_at, read_props, Component, MeshInstance, Placement, Transform};
 use crate::landscape::{landscape_roots, read_landscapes};
+use crate::light::{light_kind, read_light, LevelLight, LightKind, DEFAULT_CHANNELS};
 use crate::package::{ObjectExport, Package};
-use crate::properties::{prop_bool, prop_object, read_object_header};
+use crate::properties::{prop_bool, prop_object, read_object_header, PropValue, Properties};
 use crate::reader::Reader;
 use crate::skeletal_mesh::{convert_vector, MeshData, UNIT_SCALE};
 use std::collections::HashMap;
@@ -16,24 +17,25 @@ pub struct LevelPart {
     pub path: String,
     pub materials: Vec<Option<String>>,
     pub transforms: Vec<Transform>,
+    pub channels: u8,
 }
 
 pub fn level_instances(parts: Vec<LevelPart>, is_static: impl Fn(&str) -> bool) -> Vec<MeshInstance> {
     let mut used: HashMap<String, usize> = HashMap::new();
     let mut out = Vec::new();
-    for LevelPart { path, materials, transforms } in parts {
+    for LevelPart { path, materials, transforms, channels } in parts {
         let mut key = || {
             let count = used.entry(path.clone()).or_insert(0);
             *count += 1;
             if *count == 1 { path.clone() } else { format!("{}#{}", path, count) }
         };
         if is_static(&path) {
-            out.push(MeshInstance { key: key(), path: path.clone(), placement: None, copies: transforms, materials });
+            out.push(MeshInstance { key: key(), path: path.clone(), placement: None, copies: transforms, materials, channels });
             continue;
         }
         for transform in transforms {
             let placement = Some(Placement { host: None, bone: None, transform });
-            out.push(MeshInstance { key: key(), path: path.clone(), placement, copies: Vec::new(), materials: materials.clone() });
+            out.push(MeshInstance { key: key(), path: path.clone(), placement, copies: Vec::new(), materials: materials.clone(), channels });
         }
     }
     out
@@ -70,16 +72,24 @@ fn archetype<'a>(pkg: &'a Package, export: &ObjectExport, find: &impl Fn(&str) -
     Some((source, found))
 }
 
-fn read_component<'a>(pkg: &'a Package, export: &'a ObjectExport, find: &impl Fn(&str) -> Option<&'a Package>) -> Option<Component> {
+fn lineage<'a>(pkg: &'a Package, export: &'a ObjectExport, find: &impl Fn(&str) -> Option<&'a Package>) -> Vec<(&'a Package, &'a ObjectExport)> {
     let mut chain = vec![(pkg, export)];
     while let Some(next) = chain.last().filter(|_| chain.len() < MAX_ARCHETYPES).and_then(|(p, e)| archetype(p, e, find)) {
         chain.push(next);
     }
+    chain
+}
+
+fn read_component<'a>(pkg: &'a Package, export: &'a ObjectExport, find: &impl Fn(&str) -> Option<&'a Package>) -> Option<Component> {
     let mut out = Component::default();
-    for (pkg, export) in chain.into_iter().rev() {
+    for (pkg, export) in lineage(pkg, export, find).into_iter().rev() {
         out.overlay(Component::read(pkg, &export.object_name, &read_props(pkg, export)?));
     }
     Some(out)
+}
+
+fn actor_hidden(pkg: &Package, component: &ObjectExport) -> bool {
+    export_at(pkg, component.outer_index).and_then(|e| read_props(pkg, e)).is_some_and(|p| prop_bool(&p, "bHidden"))
 }
 
 fn matrix_at(data: &[u8], wide: bool) -> [[f64; 4]; 4] {
@@ -186,8 +196,7 @@ impl Level {
             if class.contains("Instanced") {
                 node.instances = Some(read_instances(pkg, export));
             }
-            let actor = export_at(pkg, export.outer_index).and_then(|e| read_props(pkg, e));
-            if actor.is_some_and(|p| prop_bool(&p, "bHidden")) {
+            if actor_hidden(pkg, export) {
                 node.component.hidden = Some(true);
             }
             level.order.push(index);
@@ -236,9 +245,32 @@ impl Level {
         read_landscapes(pkg, |root| self.world(root, &|_| None))
     }
 
+    pub fn lights<'a>(&mut self, pkg: &'a Package, find: impl Fn(&str) -> Option<&'a Package>) -> Vec<LevelLight> {
+        let mut out = Vec::new();
+        for (i, export) in pkg.exports.iter().enumerate() {
+            let Some(kind) = pkg.export_class_name(export).and_then(light_kind) else { continue };
+            let index = i as i32 + 1;
+            self.add(pkg, index, &find);
+            if self.nodes.get(&index).is_none_or(|n| n.component.hidden == Some(true)) || actor_hidden(pkg, export) {
+                continue;
+            }
+            let chain = lineage(pkg, export, &find);
+            let props: Vec<Properties> = chain.iter().map(|(pkg, export)| read_props(pkg, export).unwrap_or_default()).collect();
+            let Some(mut light) = read_light(kind, &props, &self.world(index, &|_| None)) else { continue };
+            if kind == LightKind::Sky {
+                light.cubemap = chain.iter().zip(&props).find_map(|((pkg, _), props)| match props.get("Cubemap") {
+                    Some(PropValue::Object(i)) => pkg.import_path(*i),
+                    _ => None,
+                });
+            }
+            out.push(light);
+        }
+        out
+    }
+
     pub fn place<'a>(&self, load: impl Fn(&str) -> Option<(String, &'a MeshData)>) -> Vec<LevelPart> {
         let mut parts: Vec<LevelPart> = Vec::new();
-        let mut known: HashMap<(String, Vec<Option<String>>), usize> = HashMap::new();
+        let mut known: HashMap<(String, Vec<Option<String>>, u8), usize> = HashMap::new();
         for &index in &self.order {
             let node = &self.nodes[&index];
             if node.component.hidden == Some(true) {
@@ -246,9 +278,10 @@ impl Level {
             }
             let Some((path, _)) = Self::mesh_of(node).and_then(&load) else { continue };
             let materials = node.component.materials.clone().filter(|m| m.iter().any(Option::is_some)).unwrap_or_default();
+            let channels = node.component.channels.unwrap_or(DEFAULT_CHANNELS);
             let world = self.world(index, &load);
-            let part = *known.entry((path.clone(), materials.clone())).or_insert_with(|| {
-                parts.push(LevelPart { path, materials, transforms: Vec::new() });
+            let part = *known.entry((path.clone(), materials.clone(), channels)).or_insert_with(|| {
+                parts.push(LevelPart { path, materials, transforms: Vec::new(), channels });
                 parts.len() - 1
             });
             match &node.instances {
@@ -317,6 +350,7 @@ mod tests {
             path: path.into(),
             materials: material.map(|m| Some(m.to_string())).into_iter().collect(),
             transforms: vec![Transform::IDENTITY; 2],
+            channels: DEFAULT_CHANNELS,
         };
         let out = level_instances(vec![part("rock", None), part("rock", Some("moss")), part("deer", None)], |p| p == "rock");
         let shape: Vec<_> = out.iter().map(|i| (i.key.as_str(), i.copies.len(), i.placement.is_some())).collect();

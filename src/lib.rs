@@ -11,6 +11,7 @@ pub mod iostore;
 pub mod landscape;
 pub mod lazy;
 pub mod level;
+pub mod light;
 pub mod material;
 pub mod montage;
 pub mod pack;
@@ -28,6 +29,7 @@ pub mod usmap;
 pub mod zen;
 
 use level::{is_level, level_instances, Level, LevelPart};
+use light::{read_sky, LevelLight, LightKind, DEFAULT_CHANNELS};
 use components::{place_meshes, read_components, MeshInstance, Transform};
 use animation::{read_anim_contents, read_anim_info, read_animation, read_skeleton_bones, read_skeleton_pose, AnimInfo, SampledAnimation};
 use blend_space::{blend, blend_info, read_blend_space, BlendAxis, BlendPart, BlendSample, BlendSpace};
@@ -464,6 +466,17 @@ impl UeEnvironment {
         out
     }
 
+    pub fn level_lights(&mut self, root: &str) -> Vec<LevelLight> {
+        self.parse_pending();
+        let Some(mut level) = self.level_of(root) else { return Vec::new() };
+        let Some((key, _)) = split_package_path(root) else { return Vec::new() };
+        let mut lights = level.lights(&self.packages[&key], |p| find_package(&self.packages, p));
+        for light in lights.iter_mut().filter(|l| l.kind == LightKind::Sky) {
+            light.sky = Some(read_sky(light.cubemap.as_deref().and_then(|p| find_package(&self.packages, p)), light.ground));
+        }
+        lights
+    }
+
     fn ground_of(&self, key: &str, mesh: &MeshData) -> Option<Ground> {
         let find = |p: &str| find_package(&self.packages, p);
         let info = read_material(find(mesh.materials.first()?.material.as_deref()?)?, find)?;
@@ -478,7 +491,7 @@ impl UeEnvironment {
             let path: Option<String> = found.borrow_mut().entry(p.to_string()).or_insert_with(|| find_package(&self.packages, p).map(|pkg| pkg.path.clone())).clone();
             path.and_then(|path| self.meshes.get(&path).map(|mesh| (path, mesh)))
         });
-        parts.extend(self.landscapes.iter().map(|path| LevelPart { path: path.clone(), materials: Vec::new(), transforms: vec![Transform::IDENTITY] }));
+        parts.extend(self.landscapes.iter().map(|path| LevelPart { path: path.clone(), materials: Vec::new(), transforms: vec![Transform::IDENTITY], channels: DEFAULT_CHANNELS }));
         Some(level_instances(parts, |path| self.meshes.get(path).is_some_and(|m| m.bones.is_empty())))
     }
 

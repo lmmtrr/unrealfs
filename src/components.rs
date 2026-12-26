@@ -64,7 +64,7 @@ fn multiply(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let [x, y, z, w] = q;
     let t = [2.0 * (y * v[2] - z * v[1]), 2.0 * (z * v[0] - x * v[2]), 2.0 * (x * v[1] - y * v[0])];
     [
@@ -331,6 +331,25 @@ impl<'a> Tree<'a> {
         }
         None
     }
+}
+
+pub fn leaders<'a>(components: &'a [Component], load: impl Fn(&str) -> Option<(String, &'a MeshData, bool)>) -> Vec<(String, String)> {
+    let tree = Tree::new(components, load);
+    let rigged = |i: usize| tree.meshes[i].as_ref().filter(|m| !m.2).map(|m| m.0.clone());
+    let top_of = |index: usize| {
+        let mut top = None;
+        let mut current = index;
+        for _ in 0..MAX_DEPTH {
+            if components[current].socket.is_some() || !components[current].transform().near(&Transform::IDENTITY) {
+                break;
+            }
+            let Some(parent) = tree.parents[current] else { break };
+            top = rigged(parent).or(top);
+            current = parent;
+        }
+        top
+    };
+    (0..components.len()).filter_map(|i| Some((rigged(i)?, top_of(i)?))).filter(|(part, leader)| part != leader).collect()
 }
 
 pub fn place_meshes<'a>(components: &'a [Component], load: impl Fn(&str) -> Option<(String, &'a MeshData, bool)>) -> Vec<MeshInstance> {

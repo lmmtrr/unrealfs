@@ -166,5 +166,6 @@ pub fn read_material<'a>(pkg: &'a Package, find: impl Fn(&str) -> Option<&'a Pac
             None => break,
         }
     }
+    info.textures.retain(|t| t.texture != "None");
     Some(info)
 }

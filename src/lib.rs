@@ -13,6 +13,7 @@ pub mod iostore;
 mod known_types;
 pub mod landscape;
 pub mod lazy;
+mod leader;
 pub mod level;
 pub mod light;
 pub mod material;
@@ -34,7 +35,7 @@ pub mod zen;
 use level::{is_level, level_instances, Level, LevelPart};
 use fog::LevelFog;
 use light::{read_sky, LevelLight, LightKind, DEFAULT_CHANNELS};
-use components::{place_meshes, read_components, MeshInstance, Transform};
+use components::{leaders, place_meshes, read_components, MeshInstance, Transform};
 use animation::{read_anim_contents, read_anim_info, read_animation, read_skeleton_bones, read_skeleton_pose, AnimInfo, SampledAnimation};
 use blend_space::{blend, blend_info, read_blend_space, BlendAxis, BlendPart, BlendSample, BlendSpace};
 use ground::{extent, read_layer_name, read_patches, Ground};
@@ -437,6 +438,35 @@ impl UeEnvironment {
             heads::seat_heads(&mut instances, &meshes);
         }
         instances
+    }
+
+    fn leaders_of(&self, root: &str) -> Vec<(String, String)> {
+        let Some(pkg) = split_package_path(root).and_then(|(key, _)| self.packages.get(&key)).filter(|p| !is_level(p)) else {
+            return Vec::new();
+        };
+        let rigged = |path: &str| self.meshes.get(path).is_some_and(|m| !m.bones.is_empty());
+        if rigged(&pkg.path) {
+            let mut parts: Vec<&String> = self.meshes.keys().filter(|path| **path != pkg.path && rigged(path)).collect();
+            parts.sort();
+            return parts.into_iter().map(|path| (path.clone(), pkg.path.clone())).collect();
+        }
+        let components = read_components(pkg, |p| find_package(&self.packages, p));
+        leaders(&components, |p| {
+            let pkg = find_package(&self.packages, p)?;
+            let mesh = self.meshes.get(&pkg.path)?;
+            Some((pkg.path.clone(), mesh, mesh.bones.is_empty()))
+        })
+    }
+
+    pub fn follow_leaders(&mut self, root: &str) {
+        self.parse_pending();
+        for (part, leader) in self.leaders_of(root) {
+            let Some(mut mesh) = self.meshes.remove(&part) else { continue };
+            if let Some(leader) = self.meshes.get(&leader) {
+                leader::follow(&mut mesh, leader);
+            }
+            self.meshes.insert(part, mesh);
+        }
     }
 
     fn level_of(&self, root: &str) -> Option<Level> {

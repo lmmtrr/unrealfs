@@ -8,6 +8,9 @@ const MAX_CHUNKS: i32 = 1 << 16;
 const CHUNK_COOKED: u32 = 1;
 const CHUNK_HAS_SEEK_OFFSET: u32 = 2;
 const CHUNK_FLAGS: u32 = 7;
+const FORMATS: &[&str] = &["BINKA", "OGG", "OPUS", "ADPCM", "PCM", "RADA"];
+const GUID_SIZE: usize = 16;
+const MAX_PROPERTY_BYTES: usize = 4096;
 const HEADER_PADDINGS: [usize; 2] = [0, 4];
 
 pub struct Sound {
@@ -41,7 +44,7 @@ fn copy_bulk(pkg: &Package, r: &mut Reader) -> Result<Vec<u8>> {
 }
 
 fn read_chunks(pkg: &Package, r: &mut Reader) -> Result<(String, Vec<u8>)> {
-    r.skip(16)?;
+    r.skip(GUID_SIZE)?;
     let count = r.i32()?;
     if !(1..=MAX_CHUNKS).contains(&count) {
         return Err(format!("invalid sound chunk count {}", count));
@@ -82,8 +85,31 @@ fn read_body(pkg: &Package, data: &[u8], start: usize, streamed: bool) -> Result
     Err(first_error.unwrap_or_default())
 }
 
+fn find_body(pkg: &Package, data: &[u8]) -> Result<(String, Vec<u8>)> {
+    let read_at = |pos: usize| {
+        let mut r = Reader::new(data);
+        r.pos = pos;
+        r
+    };
+    let starts: Vec<usize> = (0..data.len().min(MAX_PROPERTY_BYTES))
+        .filter(|&at| {
+            let mut r = read_at(at);
+            r.i32().is_ok_and(|count| (1..=MAX_CHUNKS).contains(&count)) && pkg.read_name(&mut r).is_ok_and(|name| FORMATS.iter().any(|f| name.starts_with(f)))
+        })
+        .collect();
+    let chunked = starts.iter().filter_map(|at| at.checked_sub(GUID_SIZE)).find_map(|at| read_chunks(pkg, &mut read_at(at)).ok());
+    chunked.or_else(|| starts.iter().rev().find_map(|&at| read_formats(pkg, &mut read_at(at)).ok())).ok_or_else(|| match pkg.ubulk {
+        Some(_) => "could not find the sound data".to_string(),
+        None => format!("{} needs its .ubulk file", pkg.path),
+    })
+}
+
 pub fn read_sound(pkg: &Package, export: &ObjectExport) -> Result<Sound> {
     let data = pkg.export_data(export)?;
+    if pkg.lacks_mappings() {
+        let (format, data) = find_body(pkg, data)?;
+        return Ok(Sound { format, data, duration: None });
+    }
     let mut r = Reader::new(data);
     let props = read_object_header(pkg, export, &mut r)?;
     if !r.bool32()? {
@@ -150,6 +176,16 @@ mod tests {
         put(&mut d, &[0, 0, 0x48, 2, 2, 0, 0]);
         d.extend_from_slice(b"og");
         assert_eq!(read_body(&package(b""), &d, 0, false), Ok(("OGG".into(), b"og".to_vec())));
+    }
+
+    #[test]
+    fn sound_is_found_behind_unknown_properties() {
+        let mut d = vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        d.extend_from_slice(&chunked());
+        assert_eq!(find_body(&package(b"--cde_"), &d), Ok(("OGG".into(), b"abcde".to_vec())));
+        let mut pkg = package(b"");
+        pkg.ubulk = None;
+        assert!(find_body(&pkg, &d).unwrap_err().contains(".ubulk"));
     }
 
     #[test]

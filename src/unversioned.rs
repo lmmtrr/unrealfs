@@ -33,6 +33,21 @@ fn read_header(r: &mut Reader) -> Result<(Vec<Fragment>, Vec<bool>)> {
     Ok((fragments, zeroes))
 }
 
+pub(crate) fn present_properties(r: &mut Reader) -> Result<Vec<(usize, bool)>> {
+    let (fragments, zeroes) = read_header(r)?;
+    let mut zeroes = zeroes.into_iter();
+    let mut out = Vec::new();
+    let mut index = 0;
+    for fragment in fragments {
+        index += fragment.skip;
+        for _ in 0..fragment.values {
+            out.push((index, fragment.has_zeroes && zeroes.next().unwrap_or(false)));
+            index += 1;
+        }
+    }
+    Ok(out)
+}
+
 pub fn read_unversioned_properties(pkg: &Package, mappings: &Mappings, r: &mut Reader, struct_name: &str) -> Result<Properties> {
     r.nested(|r| read_unversioned_body(pkg, mappings, r, struct_name))
 }
@@ -41,27 +56,18 @@ fn read_unversioned_body(pkg: &Package, mappings: &Mappings, r: &mut Reader, str
     if mappings.find(struct_name).is_none() {
         return Err(format!("{} is not in the .usmap mappings", struct_name));
     }
-    let (fragments, zeroes) = read_header(r)?;
-    let mut zeroes = zeroes.into_iter();
     let mut props = Properties::new();
-    let mut index = 0;
-    for fragment in fragments {
-        index += fragment.skip;
-        for _ in 0..fragment.values {
-            let is_zero = fragment.has_zeroes && zeroes.next().unwrap_or(false);
-            let (schema, element) = mappings
-                .property_at(struct_name, index)
-                .ok_or_else(|| format!("{} has no property #{} in the .usmap mappings", struct_name, index))?;
-            let key = if element > 0 { format!("{}[{}]", schema.name, element) } else { schema.name.clone() };
-            if is_zero {
-                props.insert(key, zero_value(mappings, &schema.ty));
-            } else {
-                let value = read_value(pkg, mappings, r, &schema.ty)
-                    .map_err(|e| format!("{}.{}: {}", struct_name, schema.name, e))?;
-                props.insert(key, value);
-            }
-            index += 1;
-        }
+    for (index, is_zero) in present_properties(r)? {
+        let (schema, element) = mappings
+            .property_at(struct_name, index)
+            .ok_or_else(|| format!("{} has no property #{} in the .usmap mappings", struct_name, index))?;
+        let key = if element > 0 { format!("{}[{}]", schema.name, element) } else { schema.name.clone() };
+        let value = if is_zero {
+            zero_value(mappings, &schema.ty)
+        } else {
+            read_value(pkg, mappings, r, &schema.ty).map_err(|e| format!("{}.{}: {}", struct_name, schema.name, e))?
+        };
+        props.insert(key, value);
     }
     Ok(props)
 }
@@ -203,7 +209,7 @@ fn read_native_struct(pkg: &Package, r: &mut Reader, name: &str) -> Result<Optio
     }))
 }
 
-fn read_value(pkg: &Package, mappings: &Mappings, r: &mut Reader, ty: &PropType) -> Result<PropValue> {
+pub(crate) fn read_value(pkg: &Package, mappings: &Mappings, r: &mut Reader, ty: &PropType) -> Result<PropValue> {
     Ok(match ty {
         PropType::Bool => PropValue::Bool(r.u8()? != 0),
         PropType::Byte

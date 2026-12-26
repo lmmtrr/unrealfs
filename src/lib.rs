@@ -8,7 +8,9 @@ pub mod components;
 pub mod data_table;
 pub mod fog;
 pub mod ground;
+mod heads;
 pub mod iostore;
+mod known_types;
 pub mod landscape;
 pub mod lazy;
 pub mod level;
@@ -424,11 +426,17 @@ impl UeEnvironment {
             return Vec::new();
         };
         let components = read_components(pkg, |p| find_package(&self.packages, p));
-        place_meshes(&components, |p| {
+        let mut instances = place_meshes(&components, |p| {
             let pkg = find_package(&self.packages, p)?;
             let is_static = !pkg.exports.iter().any(|e| pkg.export_class_name(e) == Some("SkeletalMesh"));
             Some((pkg.path.clone(), self.meshes.get(&pkg.path)?, is_static))
-        })
+        });
+        if pkg.lacks_mappings() {
+            let mut meshes: Vec<(&str, &MeshData)> = self.meshes.iter().filter(|(_, m)| !m.bones.is_empty()).map(|(path, m)| (path.as_str(), m)).collect();
+            meshes.sort_by_key(|(path, _)| *path);
+            heads::seat_heads(&mut instances, &meshes);
+        }
+        instances
     }
 
     fn level_of(&self, root: &str) -> Option<Level> {

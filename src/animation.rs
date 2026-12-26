@@ -1,5 +1,6 @@
-use crate::acl::{decode_scalar_tracks, decode_transform_tracks, num_frames as acl_num_frames};
+use crate::acl::{decode_scalar_tracks, decode_transform_tracks, num_frames as acl_num_frames, sample_rate as acl_sample_rate};
 use crate::bulk::read_bulk_data;
+use crate::known_types::read_sequence_properties;
 use crate::package::Package;
 use crate::properties::{read_object_header, read_tagged_properties, PropValue};
 use crate::reader::{Reader, Result};
@@ -25,6 +26,7 @@ pub struct SampledAnimation {
     pub loop_frame: Option<u32>,
 }
 
+const DEFAULT_FPS: f32 = 30.0;
 const ACF_NONE: u8 = 0;
 const ACF_FLOAT96_NO_W: u8 = 1;
 const ACF_FIXED48_NO_W: u8 = 2;
@@ -45,7 +47,10 @@ fn find_export<'a>(pkg: &'a Package, class: &str) -> Result<&'a crate::package::
 
 pub fn read_anim_info(pkg: &Package) -> Result<AnimInfo> {
     let export = find_export(pkg, "AnimSequence")?;
-    let props = read_object_header(pkg, export, &mut Reader::new(pkg.export_data(export)?))?;
+    let props = match read_object_header(pkg, export, &mut Reader::new(pkg.export_data(export)?)) {
+        Err(_) if pkg.lacks_mappings() => return Ok(read_compressed(pkg)?.0),
+        props => props?,
+    };
     let mut info = info_from_props(pkg, &export.object_name, &props);
     if info.num_frames == 0 {
         if let Ok((with_keys, _, compressed)) = read_compressed(pkg) {
@@ -81,9 +86,22 @@ pub fn read_skeleton_bones(pkg: &Package) -> Result<Vec<String>> {
 
 pub fn read_skeleton_pose(pkg: &Package) -> Result<Vec<Bone>> {
     let export = find_export(pkg, "Skeleton")?;
-    let mut r = Reader::new(pkg.export_data(export)?);
-    read_object_header(pkg, export, &mut r)?;
-    read_reference_skeleton(pkg, &mut r)
+    let data = pkg.export_data(export)?;
+    let mut r = Reader::new(data);
+    match read_object_header(pkg, export, &mut r) {
+        Ok(_) => read_reference_skeleton(pkg, &mut r),
+        Err(e) if pkg.lacks_mappings() => (0..data.len())
+            .find_map(|start| {
+                r.pos = start;
+                read_reference_skeleton(pkg, &mut r).ok().filter(|bones| is_hierarchy(bones))
+            })
+            .ok_or(e),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_hierarchy(bones: &[Bone]) -> bool {
+    !bones.is_empty() && bones.iter().enumerate().all(|(i, b)| if i == 0 { b.parent == -1 } else { (0..i as i32).contains(&b.parent) })
 }
 
 struct Compressed {
@@ -553,10 +571,37 @@ fn eval_weighted(a: &CurveKey, b: &CurveKey, time: f32) -> f32 {
     bezier(a.value, a.value + leave_y, b.value - arrive_y, b.value, (low + high) * 0.5)
 }
 
+fn find_compressed(pkg: &Package, export: &crate::package::ObjectExport) -> Option<(AnimInfo, Vec<i32>, Compressed)> {
+    let data = pkg.export_data(export).ok()?;
+    let mut r = Reader::new(data);
+    let (track_map, compressed) = (0..data.len()).find_map(|start| {
+        r.pos = start;
+        if !r.bool32().ok()? {
+            return None;
+        }
+        let (track_map, compressed) = read_layout_4_23_plus(pkg, &mut r).ok()?;
+        let has_bones = !track_map.is_empty() && if compressed.acl { acl_num_frames(&compressed.stream).is_some() } else { compressed.num_keys > 0 };
+        let has_curves = track_map.is_empty() && !compressed.curves.names.is_empty() && sample_curves(&compressed.curves, 1, DEFAULT_FPS).is_ok();
+        (has_bones || has_curves).then_some((track_map, compressed))
+    })?;
+    let mut info = info_from_props(pkg, &export.object_name, &read_sequence_properties(pkg, export));
+    let bones = if compressed.acl { acl_num_frames(&compressed.stream) } else { None };
+    let (frames, fps) = match bones {
+        Some(frames) => (frames, acl_sample_rate(&compressed.stream)),
+        None => (compressed.num_keys, None),
+    };
+    info.num_frames = frames;
+    info.length = frames.saturating_sub(1) as f32 / fps.unwrap_or(DEFAULT_FPS);
+    Some((info, track_map, compressed))
+}
+
 fn read_compressed(pkg: &Package) -> Result<(AnimInfo, Vec<i32>, Compressed)> {
     let export = find_export(pkg, "AnimSequence")?;
     let mut r = Reader::new(pkg.export_data(export)?);
-    let props = read_object_header(pkg, export, &mut r)?;
+    let props = match read_object_header(pkg, export, &mut r) {
+        Err(e) if pkg.lacks_mappings() => return find_compressed(pkg, export).ok_or(e),
+        props => props?,
+    };
     let mut info = info_from_props(pkg, &export.object_name, &props);
     r.skip(16)?;
     r.skip(2)?;

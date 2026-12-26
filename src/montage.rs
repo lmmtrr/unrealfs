@@ -1,4 +1,5 @@
 use crate::animation::{AnimInfo, SampledAnimation};
+use crate::known_types::read_montage_properties;
 use crate::package::{ObjectExport, Package};
 use crate::properties::{read_object_header, PropValue, Properties};
 use crate::reader::{Reader, Result};
@@ -138,7 +139,11 @@ fn read_segments(pkg: &Package, track: Option<&PropValue>) -> Vec<Segment> {
 
 pub fn read_montage(pkg: &Package) -> Option<Montage> {
     let export = montage_export(pkg)?;
-    let props = read_object_header(pkg, export, &mut Reader::new(pkg.export_data(export).ok()?)).ok()?;
+    let props = match read_object_header(pkg, export, &mut Reader::new(pkg.export_data(export).ok()?)) {
+        Ok(props) => props,
+        Err(_) if pkg.lacks_mappings() => read_montage_properties(pkg, export)?,
+        Err(_) => return None,
+    };
     let tracks: Vec<(&str, Vec<Segment>)> = match props.get("SlotAnimTracks") {
         Some(PropValue::Array(slots)) => slots
             .iter()

@@ -5,6 +5,8 @@ use crate::reader::{Reader, Result};
 
 pub const TEXTURE_CLASSES: &[&str] = &["Texture2D", "TextureCube", "Texture2DArray"];
 
+const MAX_PROPERTY_BYTES: usize = 4096;
+
 pub struct DecodedTexture {
     pub width: usize,
     pub height: usize,
@@ -274,7 +276,21 @@ pub fn read_texture_layers(pkg: &Package, export: &ObjectExport) -> Result<Textu
 fn read_layers(pkg: &Package, export: &ObjectExport, limit: usize) -> Result<TextureLayers> {
     let data = pkg.export_data(export)?;
     let mut r = Reader::new(data);
-    read_object_header(pkg, export, &mut r)?;
+    match read_object_header(pkg, export, &mut r) {
+        Ok(_) => read_platform_data(pkg, &mut r, limit),
+        Err(e) if pkg.lacks_mappings() => (0..data.len().min(MAX_PROPERTY_BYTES))
+            .find_map(|start| {
+                r.pos = start;
+                read_pixel_format(pkg, &mut r).ok().filter(|f| f != "None")?;
+                r.pos = start;
+                read_platform_data(pkg, &mut r, limit).ok()
+            })
+            .ok_or(e),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_pixel_format(pkg: &Package, r: &mut Reader) -> Result<String> {
     r.skip(2)?;
     r.skip(2)?;
     if !r.bool32()? {
@@ -282,14 +298,16 @@ fn read_layers(pkg: &Package, export: &ObjectExport, limit: usize) -> Result<Tex
     }
     let start = r.pos;
     let gaps: &[usize] = if pkg.is_ue5 { &[4, 0] } else { &[0] };
-    let pixel_format = gaps
-        .iter()
+    gaps.iter()
         .find_map(|&gap| {
             r.pos = start + gap;
-            pkg.read_name(&mut r).ok().filter(|n| n.starts_with("PF_") || n == "None")
+            pkg.read_name(r).ok().filter(|n| n.starts_with("PF_") || n == "None")
         })
-        .ok_or("could not find the texture pixel format")?;
-    if pixel_format == "None" {
+        .ok_or_else(|| "could not find the texture pixel format".to_string())
+}
+
+fn read_platform_data<'a>(pkg: &'a Package, r: &mut Reader<'a>, limit: usize) -> Result<TextureLayers> {
+    if read_pixel_format(pkg, r)? == "None" {
         return Err("texture has no platform data".into());
     }
     r.i64()?;
@@ -310,7 +328,7 @@ fn read_layers(pkg: &Package, export: &ObjectExport, limit: usize) -> Result<Tex
         if !pkg.is_ue5 {
             r.bool32()?;
         }
-        let payload = read_bulk_data(pkg, &mut r).unwrap_or(None);
+        let payload = read_bulk_data(pkg, r).unwrap_or(None);
         let width = r.i32()?;
         let height = r.i32()?;
         r.i32()?;

@@ -120,7 +120,7 @@ fn read_buffers(r: &mut Reader, layout: Layout) -> Result<Geometry> {
     }
     let positions = read_positions(r)?;
     let profile = Profile { minor: layout.minor, section_extra: 0, ue5: false, material_extra: 0 };
-    let (normals, uvs) = read_static_mesh_vertex_buffer(r, profile)?;
+    let (normals, uvs, _) = read_static_mesh_vertex_buffer(r, profile)?;
     let color_strip = StripFlags::read(r)?;
     r.i32()?;
     let num_colors = r.i32()?;
@@ -385,6 +385,7 @@ pub fn read_static_mesh(pkg: &Package, export: &ObjectExport) -> Result<MeshData
                 index_count: s.num_triangles * 3,
             })
             .collect(),
+        uvs2: Vec::new(),
         skeleton: None,
         physics_asset: None,
         physics_bones: Vec::new(),

@@ -1,3 +1,4 @@
+use crate::known_types::read_material_instance;
 use crate::package::{ObjectExport, Package};
 use crate::properties::{read_object_header, PropValue, Properties};
 use serde::Serialize;
@@ -147,7 +148,11 @@ pub fn read_material<'a>(pkg: &'a Package, find: impl Fn(&str) -> Option<&'a Pac
             info.name = export.object_name.clone();
         }
         let data = current.export_data(export).ok()?;
-        let props = read_object_header(current, export, &mut crate::reader::Reader::new(data)).ok()?;
+        let props = match read_object_header(current, export, &mut crate::reader::Reader::new(data)) {
+            Ok(props) => props,
+            Err(_) if current.lacks_mappings() => read_material_instance(current, export)?,
+            Err(_) => return None,
+        };
         merge_instance(&mut info, current, &props);
         let parent = match props.get("Parent") {
             Some(PropValue::Object(i)) => current.import_path(*i),

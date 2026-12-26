@@ -106,6 +106,7 @@ pub struct MeshData {
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
     pub uvs: Vec<f32>,
+    pub uvs2: Vec<f32>,
     pub indices: Vec<u32>,
     pub skin_indices: Vec<u32>,
     pub skin_weights: Vec<f32>,
@@ -156,6 +157,7 @@ struct Geometry {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    uvs2: Vec<[f32; 2]>,
     influences: Vec<Vec<(u16, u16)>>,
 }
 
@@ -200,7 +202,9 @@ fn half_to_f32(h: u16) -> f32 {
     }
 }
 
-pub(crate) fn read_static_mesh_vertex_buffer(r: &mut Reader, profile: Profile) -> Result<(Vec<[f32; 3]>, Vec<[f32; 2]>)> {
+type Surface = (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 2]>);
+
+pub(crate) fn read_static_mesh_vertex_buffer(r: &mut Reader, profile: Profile) -> Result<Surface> {
     let strip = StripFlags::read(r)?;
     let num_tex_coords = r.i32()?;
     let num_vertices = r.i32()?;
@@ -210,7 +214,7 @@ pub(crate) fn read_static_mesh_vertex_buffer(r: &mut Reader, profile: Profile) -
         return Err(format!("unexpected vertex buffer ({} uv sets, {} vertices)", num_tex_coords, num_vertices));
     }
     if strip.audio_visual_stripped() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let num_vertices = num_vertices as usize;
     let num_tex_coords = num_tex_coords as usize;
@@ -243,9 +247,10 @@ pub(crate) fn read_static_mesh_vertex_buffer(r: &mut Reader, profile: Profile) -
         return Err(format!("unexpected uv buffer ({} x {})", uv_count, uv_size));
     }
     let stride = uv_elem * num_tex_coords;
-    let uvs = (0..num_vertices)
-        .map(|i| {
-            let c = &uv_data[i * stride..i * stride + uv_elem];
+    let read_set = |set: usize| -> Vec<[f32; 2]> {
+        (0..num_vertices).map(|i| {
+            let at = i * stride + set * uv_elem;
+            let c = &uv_data[at..at + uv_elem];
             if full_precision_uvs {
                 [
                     f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
@@ -258,8 +263,10 @@ pub(crate) fn read_static_mesh_vertex_buffer(r: &mut Reader, profile: Profile) -
                 ]
             }
         })
-        .collect();
-    Ok((normals, uvs))
+        .collect()
+    };
+    let second = if num_tex_coords > 1 { read_set(1) } else { Vec::new() };
+    Ok((normals, read_set(0), second))
 }
 
 fn read_skin_weights(r: &mut Reader, profile: Profile) -> Result<Vec<Vec<(u16, u16)>>> {
@@ -396,20 +403,20 @@ fn read_sections(r: &mut Reader, profile: Profile) -> Result<Vec<RenderSection>>
     (0..n).map(|_| read_render_section(r, profile)).collect()
 }
 
-type VertexStreams = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<Vec<(u16, u16)>>);
+type VertexStreams = (Surface, Vec<[f32; 3]>, Vec<Vec<(u16, u16)>>);
 
 fn read_vertex_streams(r: &mut Reader, profile: Profile) -> Result<VertexStreams> {
     let positions = read_positions(r)?;
-    let (normals, uvs) = read_static_mesh_vertex_buffer(r, profile)?;
+    let surface = read_static_mesh_vertex_buffer(r, profile)?;
     let influences = read_skin_weights(r, profile)?;
-    Ok((positions, normals, uvs, influences))
+    Ok((surface, positions, influences))
 }
 
 fn read_streamed_data(r: &mut Reader, profile: Profile) -> Result<Geometry> {
     StripFlags::read(r)?;
     let indices = read_index_buffer(r)?;
-    let (positions, normals, uvs, influences) = read_vertex_streams(r, profile)?;
-    Ok(Geometry { indices, positions, normals, uvs, influences })
+    let ((normals, uvs, uvs2), positions, influences) = read_vertex_streams(r, profile)?;
+    Ok(Geometry { indices, positions, normals, uvs, uvs2, influences })
 }
 
 enum LodRead {
@@ -463,8 +470,8 @@ fn read_lod_legacy(r: &mut Reader, profile: Profile) -> Result<LodRead> {
     if strip.audio_visual_stripped() || strip.class_stripped(2) {
         return Ok(LodRead::Empty);
     }
-    let (positions, normals, uvs, influences) = read_vertex_streams(r, profile)?;
-    Ok(LodRead::Geometry(sections, Geometry { indices, positions, normals, uvs, influences }))
+    let ((normals, uvs, uvs2), positions, influences) = read_vertex_streams(r, profile)?;
+    Ok(LodRead::Geometry(sections, Geometry { indices, positions, normals, uvs, uvs2, influences }))
 }
 
 fn validate(sections: &[RenderSection], geo: &Geometry, num_bones: usize, num_materials: usize) -> Result<()> {
@@ -647,7 +654,8 @@ pub fn read_skeletal_mesh(pkg: &Package, export: &ObjectExport, profile: Profile
         let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
         normals.extend_from_slice(&[v[0] / len, v[1] / len, v[2] / len]);
     }
-    let uvs = geo.uvs.iter().flat_map(|uv| [uv[0], uv[1]]).collect();
+    let uvs = geo.uvs.into_iter().flatten().collect();
+    let uvs2 = geo.uvs2.into_iter().flatten().collect();
     let mut skin_indices = vec![0u32; n * 4];
     let mut skin_weights = vec![0f32; n * 4];
     for s in &sections {
@@ -688,6 +696,7 @@ pub fn read_skeletal_mesh(pkg: &Package, export: &ObjectExport, profile: Profile
         positions,
         normals,
         uvs,
+        uvs2,
         indices: geo.indices,
         skin_indices,
         skin_weights,

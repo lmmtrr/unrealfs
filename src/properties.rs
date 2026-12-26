@@ -1,4 +1,5 @@
 use crate::package::{soft_path_text, ObjectExport, Package};
+use crate::known_types;
 use crate::unversioned::read_unversioned_properties;
 use crate::reader::{Reader, Result};
 use std::collections::HashMap;
@@ -365,11 +366,12 @@ fn read_map_value(pkg: &Package, r: &mut Reader, tag: &Tag) -> Result<PropValue>
 
 pub fn read_object_header(pkg: &Package, export: &ObjectExport, r: &mut Reader) -> Result<Properties> {
     let props = if pkg.unversioned_properties {
+        let class = pkg.export_class_name(export).ok_or("export has no class")?;
         let mappings = pkg
             .mappings
-            .as_ref()
+            .as_deref()
+            .or_else(|| Some(known_types::mappings()).filter(|known| known.find(class).is_some()))
             .ok_or("this package uses unversioned properties; drop the game's .usmap mappings file together with it")?;
-        let class = pkg.export_class_name(export).ok_or("export has no class")?;
         read_unversioned_properties(pkg, mappings, r, class)?
     } else {
         if pkg.property_tag_extensions() && r.u8()? & EXTENSION_OVERRIDABLE_INFORMATION != 0 {

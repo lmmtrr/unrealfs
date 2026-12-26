@@ -501,6 +501,10 @@ impl Package {
         self.mappings.as_ref().and_then(|m| m.package_version).map_or(0, |(_, ue5)| ue5)
     }
 
+    pub fn lacks_mappings(&self) -> bool {
+        self.unversioned_properties && self.mappings.is_none()
+    }
+
     pub fn engine_version(&self) -> Option<(u16, u16, u16)> {
         self.engine_version.or_else(|| self.mappings.as_ref().and_then(|m| m.engine_version))
     }

@@ -1,3 +1,4 @@
+use crate::known_types::referenced_mesh;
 use crate::light::{read_channels, DEFAULT_CHANNELS};
 use crate::package::{ObjectExport, Package};
 use crate::properties::{prop_bool, prop_name, prop_object, prop_vector, read_object_header, PropValue, Properties};
@@ -157,6 +158,16 @@ pub(crate) fn read_props(pkg: &Package, export: &ObjectExport) -> Option<Propert
     read_object_header(pkg, export, &mut Reader::new(pkg.export_data(export).ok()?)).ok()
 }
 
+fn read_component(pkg: &Package, name: &str, export: &ObjectExport) -> Option<Component> {
+    match read_props(pkg, export) {
+        Some(props) => Some(Component::read(pkg, name, &props)),
+        None if pkg.lacks_mappings() => {
+            Some(Component { name: name.to_string(), mesh: referenced_mesh(pkg, export).map(Some), ..Component::default() })
+        }
+        None => None,
+    }
+}
+
 pub(crate) fn export_at(pkg: &Package, index: i32) -> Option<&ObjectExport> {
     pkg.exports.get(usize::try_from(index).ok()?.checked_sub(1)?)
 }
@@ -176,8 +187,8 @@ fn add_native(pkg: &Package, class: &ObjectExport, out: &mut Vec<Component>) {
     let default_name = format!("Default__{}", class.object_name);
     let Some(owner) = pkg.exports.iter().position(|e| e.object_name == default_name) else { return };
     for export in pkg.exports.iter().filter(|e| e.outer_index == owner as i32 + 1) {
-        if let Some(props) = read_props(pkg, export) {
-            put(out, Component::read(pkg, &export.object_name, &props));
+        if let Some(component) = read_component(pkg, &export.object_name, export) {
+            put(out, component);
         }
     }
 }
@@ -199,8 +210,8 @@ fn add_script(pkg: &Package, out: &mut Vec<Component>) {
     let name_of = |props: &Properties| prop_name(props, "InternalVariableName");
     for (index, props) in &nodes {
         let Some(name) = name_of(props) else { continue };
-        let template = export_at(pkg, prop_object(props, "ComponentTemplate")).and_then(|e| read_props(pkg, e)).unwrap_or_default();
-        let mut component = Component::read(pkg, &name, &template);
+        let template = export_at(pkg, prop_object(props, "ComponentTemplate"));
+        let mut component = template.and_then(|e| read_component(pkg, &name, e)).unwrap_or_else(|| Component { name: name.clone(), ..Component::default() });
         let owner = nodes.iter().find(|(_, p)| children(p).contains(index)).and_then(|(_, p)| name_of(p));
         component.parent = owner.or_else(|| socket_name(props, "ParentComponentOrVariableName")).or(component.parent);
         component.socket = socket_name(props, "AttachToName").or(component.socket);

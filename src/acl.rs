@@ -325,6 +325,11 @@ pub fn decode_scalar_tracks(bytes: &[u8]) -> Result<AclCurves> {
     Ok(AclCurves { sample_rate, tracks })
 }
 
+pub fn sample_rate(bytes: &[u8]) -> Option<f32> {
+    let rate = f32::from_bits(Data(bytes).u32(24).ok()?);
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
 pub fn num_frames(bytes: &[u8]) -> Option<u32> {
     let d = Data(bytes);
     if d.u32(8).ok()? != TRACKS_TAG {
